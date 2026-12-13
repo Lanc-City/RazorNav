@@ -1,0 +1,35 @@
+package com.example.razornav.map
+
+import android.graphics.Rect
+import androidx.car.app.SurfaceContainer
+import com.example.razornav.routing.GeoPoint
+import com.example.razornav.routing.PlaceCandidate
+
+interface CarMapEngine {
+    fun attachSurface(surfaceContainer: SurfaceContainer)
+    fun detachSurface()
+    fun updateVisibleArea(visibleArea: Rect) {}
+    fun updateLocation(latitude: Double, longitude: Double, bearing: Float?)
+    fun updateSpeedTelemetry(speedMph: Double?, speedLimitMph: Double?)
+    fun setSpeedAlertThresholdMph(thresholdMph: Int)
+    fun updateTripBanner(
+        active: Boolean,
+        etaText: String? = null,
+        summaryText: String? = null,
+        destinationText: String? = null
+    ) {}
+    fun setRoute(waypoints: List<GeoPoint>)
+    fun clearRoute()
+    fun setTrafficSignals(signals: List<GeoPoint>) {}
+    fun setSavedPlaces(home: PlaceCandidate?, work: PlaceCandidate?)
+    fun fitBounds(points: List<GeoPoint>)
+    fun updateTurnBanner(instruction: String?, distanceText: String?)
+    fun panBy(dx: Float, dy: Float) {}
+    fun zoomBy(zoomDelta: Double) {}
+    fun zoomIn()
+    fun zoomOut()
+    fun recenter()
+    fun setDarkMode(enabled: Boolean)
+    fun setDarkModeLightsEnabled(enabled: Boolean)
+    fun destroy()
+}

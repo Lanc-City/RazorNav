@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">RazorNav</string>
+    <string name="hud_mph">MPH</string>
+    <string name="hud_speed_limit_label">SPEED\nLIMIT</string>
+    <string name="hud_speed_value">%1$d</string>
+    <string name="hud_speed_limit_value">%1$d</string>
+</resources>
