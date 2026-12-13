@@ -8,7 +8,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.Rect
 import android.location.Location
 import android.media.AudioAttributes
@@ -25,14 +24,10 @@ import androidx.car.app.SurfaceContainer
 import androidx.car.app.annotations.RequiresCarApi
 import androidx.car.app.model.Action
 import androidx.car.app.model.ActionStrip
-import androidx.car.app.model.CarColor
 import androidx.car.app.model.CarIcon
-import androidx.car.app.model.Distance
 import androidx.car.app.model.Template
 import androidx.car.app.navigation.model.Maneuver
 import androidx.car.app.navigation.model.NavigationTemplate
-import androidx.car.app.navigation.model.RoutingInfo
-import androidx.car.app.navigation.model.Step
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.drawable.IconCompat
@@ -160,6 +155,13 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
 
     private val surfaceCallback = object : SurfaceCallback {
         override fun onSurfaceAvailable(surfaceContainer: SurfaceContainer) {
+            (mapEngine as? MapLibreCarMapEngine)?.setOnCancelRouteListener {
+                clearActiveRoute()
+            }
+            (mapEngine as? MapLibreCarMapEngine)?.setOnSecondaryTripActionListener {
+                mapEngine.recenter()
+                invalidate()
+            }
             mapEngine.attachSurface(surfaceContainer)
             mapEngine.setSpeedAlertThresholdMph(settingsManager.speedAlertThresholdMph)
             mapEngine.setDarkModeLightsEnabled(settingsManager.isDarkModeLightsEnabled)
@@ -188,6 +190,11 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                 mapEngine.recenter()
             } else {
                 mapEngine.updateTripBanner(active = false)
+                (mapEngine as? MapLibreCarMapEngine)?.updateTurnGuidance(
+                    active = false,
+                    instruction = null,
+                    distanceText = null
+                )
             }
         }
 
@@ -213,12 +220,23 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         }
 
         override fun onClick(x: Float, y: Float) {
+            if ((mapEngine as? MapLibreCarMapEngine)?.handleSurfaceClick(x, y) == true) {
+                invalidate()
+                return
+            }
             invalidate()
         }
     }
 
     init {
         initTts()
+        (mapEngine as? MapLibreCarMapEngine)?.setOnCancelRouteListener {
+            clearActiveRoute()
+        }
+        (mapEngine as? MapLibreCarMapEngine)?.setOnSecondaryTripActionListener {
+            mapEngine.recenter()
+            invalidate()
+        }
 
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onCreate(owner: LifecycleOwner) {
@@ -546,18 +564,23 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         tts?.stop()
         abandonNavAudioFocus()
         mapEngine.updateTripBanner(active = false)
+        (mapEngine as? MapLibreCarMapEngine)?.updateTurnGuidance(
+            active = false,
+            instruction = null,
+            distanceText = null
+        )
         mapEngine.clearRoute()
         mapEngine.recenter()
         invalidate()
     }
 
-    private fun buildCarDistance(meters: Double): Distance {
+    private fun formatStepDistanceText(meters: Double): String {
         val miles = meters / 1609.344
         return if (miles < 0.1) {
             val feet = (meters * 3.28084).roundToInt().coerceAtLeast(10)
-            Distance.create(feet.toDouble(), Distance.UNIT_FEET)
+            "$feet ft"
         } else {
-            Distance.create(miles, Distance.UNIT_MILES)
+            String.format(Locale.US, "%.1f mi", miles)
         }
     }
 
@@ -606,89 +629,6 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
             else ->
                 Maneuver.TYPE_STRAIGHT
         }
-    }
-
-    private fun createTurnArrowBitmap(maneuverType: Int): Bitmap {
-        val size = 96
-        val bitmap = createBitmap(size, size)
-        val canvas = Canvas(bitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.STROKE
-            strokeWidth = 11f
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-
-        val cx = size / 2f
-        val cy = size / 2f
-        val path = Path()
-
-        when (maneuverType) {
-            Maneuver.TYPE_TURN_NORMAL_LEFT,
-            Maneuver.TYPE_TURN_SHARP_LEFT,
-            Maneuver.TYPE_TURN_SLIGHT_LEFT -> {
-                path.moveTo(cx + 16f, cy + 26f)
-                path.lineTo(cx + 16f, cy - 6f)
-                path.lineTo(cx - 22f, cy - 6f)
-                canvas.drawPath(path, paint)
-                canvas.drawLine(cx - 22f, cy - 6f, cx - 10f, cy - 18f, paint)
-                canvas.drawLine(cx - 22f, cy - 6f, cx - 10f, cy + 6f, paint)
-            }
-
-            Maneuver.TYPE_U_TURN_LEFT -> {
-                path.moveTo(cx + 18f, cy + 26f)
-                path.lineTo(cx + 18f, cy - 8f)
-                path.quadTo(cx + 18f, cy - 26f, cx, cy - 26f)
-                path.quadTo(cx - 18f, cy - 26f, cx - 18f, cy - 8f)
-                path.lineTo(cx - 18f, cy + 16f)
-                canvas.drawPath(path, paint)
-                canvas.drawLine(cx - 18f, cy + 16f, cx - 28f, cy + 4f, paint)
-                canvas.drawLine(cx - 18f, cy + 16f, cx - 8f, cy + 4f, paint)
-            }
-
-            Maneuver.TYPE_TURN_NORMAL_RIGHT,
-            Maneuver.TYPE_TURN_SHARP_RIGHT,
-            Maneuver.TYPE_TURN_SLIGHT_RIGHT,
-            Maneuver.TYPE_OFF_RAMP_NORMAL_RIGHT -> {
-                path.moveTo(cx - 16f, cy + 26f)
-                path.lineTo(cx - 16f, cy - 6f)
-                path.lineTo(cx + 22f, cy - 6f)
-                canvas.drawPath(path, paint)
-                canvas.drawLine(cx + 22f, cy - 6f, cx + 10f, cy - 18f, paint)
-                canvas.drawLine(cx + 22f, cy - 6f, cx + 10f, cy + 6f, paint)
-            }
-
-            Maneuver.TYPE_DESTINATION -> {
-                canvas.drawCircle(cx, cy - 8f, 16f, paint)
-                canvas.drawLine(cx, cy + 8f, cx, cy + 28f, paint)
-            }
-
-            else -> {
-                path.moveTo(cx, cy + 26f)
-                path.lineTo(cx, cy - 24f)
-                canvas.drawPath(path, paint)
-                canvas.drawLine(cx, cy - 24f, cx - 14f, cy - 10f, paint)
-                canvas.drawLine(cx, cy - 24f, cx + 14f, cy - 10f, paint)
-            }
-        }
-        return bitmap
-    }
-
-    private fun createCloseRouteBitmap(): Bitmap {
-        val size = 64
-        val bitmap = createBitmap(size, size)
-        val canvas = Canvas(bitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.STROKE
-            strokeWidth = 7f
-            strokeCap = Paint.Cap.ROUND
-        }
-        val pad = 18f
-        canvas.drawLine(pad, pad, size - pad, size - pad, paint)
-        canvas.drawLine(size - pad, pad, pad, size - pad, paint)
-        return bitmap
     }
 
     private fun createZoomInBitmap(): Bitmap {
@@ -783,9 +723,6 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         return bitmap
     }
 
-    private fun buildManeuverIcon(maneuverType: Int): CarIcon =
-        CarIcon.Builder(IconCompat.createWithBitmap(createTurnArrowBitmap(maneuverType))).build()
-
     private fun computeRemainingMeters(loc: Location?, plan: RoutePlan): Double {
         val steps = plan.steps
         if (steps.isEmpty()) return plan.distanceMeters
@@ -834,17 +771,6 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         val actionStripBuilder = ActionStrip.Builder()
 
         if (currentPlan != null) {
-            val stopRouteAction = Action.Builder()
-                .setIcon(
-                    CarIcon.Builder(IconCompat.createWithBitmap(createCloseRouteBitmap()))
-                        .setTint(CarColor.RED)
-                        .build()
-                )
-                .setOnClickListener {
-                    clearActiveRoute()
-                }
-                .build()
-
             val isVoiceEnabled = settingsManager.isVoiceGuidanceEnabled
             val muteToggleAction = Action.Builder()
                 .setTitle(if (isVoiceEnabled) "Mute" else "Unmute")
@@ -859,9 +785,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                 }
                 .build()
 
-            actionStripBuilder
-                .addAction(stopRouteAction)
-                .addAction(muteToggleAction)
+            actionStripBuilder.addAction(muteToggleAction)
         } else {
             val searchAction = Action.Builder()
                 .setTitle("Search")
@@ -991,7 +915,6 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                 .coerceAtLeast(1)
                 .toLong()
 
-            val stepDistance = buildCarDistance(stepMeters)
             val remainingSummary = formatRemainingSummary(totalRemainingMeters, remainingSeconds)
 
             mapEngine.updateTripBanner(
@@ -1004,36 +927,23 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
             val rawStepText = activeStep?.instruction
                 ?: "Head to ${activeDestinationTitle ?: "Destination"}"
             val currentManeuverType = resolveManeuverType(rawStepText, isLastStep)
-            val maneuver = Maneuver.Builder(currentManeuverType)
-                .setIcon(buildManeuverIcon(currentManeuverType))
-                .build()
+            val stepDistanceText = formatStepDistanceText(stepMeters)
+            val nextStepText = currentPlan.steps.getOrNull(currentStepIndex + 1)?.instruction
 
-            val currentStep = Step.Builder(rawStepText)
-                .setManeuver(maneuver)
-                .build()
-
-            val routingInfoBuilder = RoutingInfo.Builder()
-                .setCurrentStep(currentStep, stepDistance)
-
-            val nextStep = currentPlan.steps.getOrNull(currentStepIndex + 1)
-            if (nextStep != null) {
-                val nextManeuverType = resolveManeuverType(
-                    nextStep.instruction,
-                    currentStepIndex + 1 >= currentPlan.steps.lastIndex
-                )
-                val nextManeuver = Maneuver.Builder(nextManeuverType)
-                    .setIcon(buildManeuverIcon(nextManeuverType))
-                    .build()
-                routingInfoBuilder.setNextStep(
-                    Step.Builder(nextStep.instruction)
-                        .setManeuver(nextManeuver)
-                        .build()
-                )
-            }
-
-            templateBuilder.setNavigationInfo(routingInfoBuilder.build())
+            (mapEngine as? MapLibreCarMapEngine)?.updateTurnGuidance(
+                active = true,
+                instruction = rawStepText,
+                distanceText = stepDistanceText,
+                maneuverType = currentManeuverType,
+                secondaryText = nextStepText?.let { "Then: $it" }
+            )
         } else {
             mapEngine.updateTripBanner(active = false)
+            (mapEngine as? MapLibreCarMapEngine)?.updateTurnGuidance(
+                active = false,
+                instruction = null,
+                distanceText = null
+            )
         }
 
         return templateBuilder.build()

@@ -28,6 +28,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.car.app.SurfaceContainer
+import androidx.car.app.navigation.model.Maneuver
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.toColorInt
 import androidx.core.view.isVisible
@@ -93,6 +94,13 @@ class MapLibreCarMapEngine(
     private var surfaceHeightPx: Int = 0
     private var lastVisibleArea: Rect? = null
 
+    private var turnBannerOverlay: TurnBannerOverlay? = null
+    private var turnBannerActive: Boolean = false
+    private var pendingTurnInstruction: String? = null
+    private var pendingTurnDistance: String? = null
+    private var pendingTurnSecondary: String? = null
+    private var pendingManeuverType: Int = Maneuver.TYPE_STRAIGHT
+
     private var speedClusterContainer: LinearLayout? = null
     private var speedValueView: TextView? = null
     private var speedPillBackground: GradientDrawable? = null
@@ -102,14 +110,13 @@ class MapLibreCarMapEngine(
     private var pendingSpeedLimitMph: Double? = null
     private var speedAlertThresholdMph: Int = SettingsManager.DEFAULT_SPEED_THRESHOLD_MPH
 
-    private var tripBannerContainer: LinearLayout? = null
-    private var tripEtaView: TextView? = null
-    private var tripSummaryView: TextView? = null
-    private var tripDestinationView: TextView? = null
+    private var tripBannerOverlay: TripBannerOverlay? = null
     private var tripBannerActive: Boolean = false
     private var pendingTripEta: String? = null
     private var pendingTripSummary: String? = null
     private var pendingTripDestination: String? = null
+    private var onCancelRouteClick: (() -> Unit)? = null
+    private var onSecondaryTripActionClick: (() -> Unit)? = null
 
     private var currentLatLng: LatLng = LatLng(40.0379, -76.3055)
     private var currentBearing: Double = 0.0
@@ -124,6 +131,24 @@ class MapLibreCarMapEngine(
 
     init {
         MapLibre.getInstance(context)
+    }
+
+    fun setOnCancelRouteListener(listener: (() -> Unit)?) {
+        onCancelRouteClick = listener
+        mainHandler.post {
+            tripBannerOverlay?.setOnCancelListener(listener)
+        }
+    }
+
+    fun setOnSecondaryTripActionListener(listener: (() -> Unit)?) {
+        onSecondaryTripActionClick = listener
+        mainHandler.post {
+            tripBannerOverlay?.setOnSecondaryActionListener(listener)
+        }
+    }
+
+    fun handleSurfaceClick(x: Float, y: Float): Boolean {
+        return tripBannerOverlay?.handleSurfaceClick(x, y) == true
     }
 
     private fun dp(value: Int): Int =
@@ -257,15 +282,50 @@ class MapLibreCarMapEngine(
     }
 
     override fun updateTurnBanner(instruction: String?, distanceText: String?) {
-        // Turn banner rendering is handled natively by Android Auto's NavigationTemplate
-        // RoutingInfo card to prevent overlapping host controls or split-screen media panels.
+        updateTurnGuidance(
+            active = !instruction.isNullOrBlank() || !distanceText.isNullOrBlank(),
+            instruction = instruction,
+            distanceText = distanceText,
+            maneuverType = Maneuver.TYPE_STRAIGHT,
+            secondaryText = null
+        )
+    }
+
+    fun updateTurnGuidance(
+        active: Boolean,
+        instruction: String?,
+        distanceText: String?,
+        maneuverType: Int = Maneuver.TYPE_STRAIGHT,
+        secondaryText: String? = null
+    ) {
+        turnBannerActive = active && (!instruction.isNullOrBlank() || !distanceText.isNullOrBlank())
+        pendingTurnInstruction = instruction
+        pendingTurnDistance = distanceText
+        pendingManeuverType = maneuverType
+        pendingTurnSecondary = secondaryText
+        mainHandler.post {
+            syncTurnBannerOverlay()
+        }
+    }
+
+    private fun syncTurnBannerOverlay() {
+        val overlay = turnBannerOverlay ?: return
+        overlay.updateMetrics(surfaceWidthPx, surfaceHeightPx, lastVisibleArea)
+        overlay.updateGuidance(
+            active = turnBannerActive,
+            instruction = pendingTurnInstruction,
+            distanceText = pendingTurnDistance,
+            maneuverType = pendingManeuverType,
+            secondaryText = pendingTurnSecondary
+        )
     }
 
     override fun updateVisibleArea(visibleArea: Rect) {
         lastVisibleArea = Rect(visibleArea)
         mainHandler.post {
+            turnBannerOverlay?.updateMetrics(surfaceWidthPx, surfaceHeightPx, lastVisibleArea)
             applySpeedClusterPlacement()
-            applyTripBannerPlacement()
+            syncTripBannerOverlay()
             applyVisibleAreaCameraPadding()
             if (followLocation) {
                 val lookAheadTarget = offsetTargetAhead(currentLatLng, currentBearing)
@@ -290,178 +350,36 @@ class MapLibreCarMapEngine(
         }
     }
 
-    private fun buildTripBanner(displayContext: Context): LinearLayout {
-        val pillBg = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(16).toFloat()
-            setColor("#F0181A1F".toColorInt())
-            setStroke(dp(1), "#2E3440".toColorInt())
-        }
-
-        // Primary row: prominent green duration + distance (Google Maps "11 min • 4.4 mi" style)
-        val summaryView = TextView(displayContext).apply {
-            setTextColor("#4ADE80".toColorInt())
-            textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
-            maxLines = 1
-            includeFontPadding = false
-        }
-
-        // Secondary row: ETA clock + destination ("12:08 AM • PA Fitness")
-        val etaView = TextView(displayContext).apply {
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            maxLines = 1
-            includeFontPadding = false
-        }
-
-        val destinationView = TextView(displayContext).apply {
-            setTextColor("#9AA4B2".toColorInt())
-            textSize = 12f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            includeFontPadding = false
-        }
-
-        val metaRow = LinearLayout(displayContext).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(
-                etaView,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            )
-            addView(
-                destinationView,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    leftMargin = dp(6)
-                }
-            )
-        }
-
-        val banner = LinearLayout(displayContext).apply {
-            orientation = LinearLayout.VERTICAL
-            background = pillBg
-            setPadding(dp(14), dp(9), dp(14), dp(9))
-            isClickable = false
-            isFocusable = false
-            isVisible = false
-            addView(
-                summaryView,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            )
-            addView(
-                metaRow,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    topMargin = dp(2)
-                }
-            )
-        }
-
-        tripBannerContainer = banner
-        tripEtaView = etaView
-        tripSummaryView = summaryView
-        tripDestinationView = destinationView
-        applyTripBannerState()
-        return banner
-    }
-
-    private fun applyTripBannerState() {
-        val banner = tripBannerContainer ?: return
-        val etaView = tripEtaView ?: return
-        val summaryView = tripSummaryView ?: return
-        val destView = tripDestinationView ?: return
-
-        if (!tripBannerActive) {
-            banner.isVisible = false
-            return
-        }
-
-        val summary = pendingTripSummary.orEmpty()
-        summaryView.text = summary
-        summaryView.isVisible = summary.isNotBlank()
-
-        val eta = pendingTripEta.orEmpty()
-        etaView.text = eta
-        etaView.isVisible = eta.isNotBlank()
-
-        val dest = pendingTripDestination.orEmpty()
-        destView.text = if (eta.isNotBlank() && dest.isNotBlank()) "•  $dest" else dest
-        destView.isVisible = dest.isNotBlank()
-
-        banner.isVisible = summaryView.isVisible || etaView.isVisible || destView.isVisible
-        applyTripBannerPlacement()
-    }
-
-    private fun applyTripBannerPlacement() {
-        val banner = tripBannerContainer ?: return
-        if (!banner.isVisible) return
-        val lp = banner.layoutParams as? FrameLayout.LayoutParams ?: return
-        if (surfaceWidthPx <= 0 || surfaceHeightPx <= 0) return
-
-        val rect = lastVisibleArea
-        val hasValidRect = rect != null && rect.width() > dp(64) && rect.height() > dp(32)
-        val isLandscape = surfaceWidthPx >= surfaceHeightPx
-        val isRightSideSplitMap = hasValidRect && rect.left > (surfaceWidthPx * 0.50f)
-
-        val targetLeft = when {
-            isRightSideSplitMap -> rect.left + dp(8)
-            isLandscape -> dp(84)
-            else -> dp(12)
-        }
-
-        val safeTop = if (hasValidRect) rect.top else dp(12)
-        val safeRight = if (hasValidRect) rect.right else surfaceWidthPx
-        val safeBottom = if (hasValidRect) rect.bottom else surfaceHeightPx
-
-        // Reserve room on the right so the trip banner never collides with the speed cluster
-        val speedClusterReservedWidth = speedClusterContainer
-            ?.takeIf { it.isVisible }
+    private fun computeSpeedClusterReservedWidthPx(): Int {
+        return speedClusterContainer
+            ?.takeIf { it.isVisible && surfaceWidthPx > 0 && surfaceHeightPx > 0 }
             ?.let { cluster ->
                 cluster.measure(
                     View.MeasureSpec.makeMeasureSpec(surfaceWidthPx, View.MeasureSpec.AT_MOST),
                     View.MeasureSpec.makeMeasureSpec(surfaceHeightPx, View.MeasureSpec.AT_MOST)
                 )
                 cluster.measuredWidth + dp(18)
-            } ?: dp(56)
+            } ?: dp(72)
+    }
 
-        val maxBannerRight = (safeRight - speedClusterReservedWidth)
-            .coerceAtLeast(targetLeft + dp(80))
-        val maxAvailableWidth = (maxBannerRight - targetLeft)
-            .coerceIn(dp(80), (surfaceWidthPx * 0.65f).toInt().coerceAtLeast(dp(80)))
-
-        banner.measure(
-            View.MeasureSpec.makeMeasureSpec(maxAvailableWidth, View.MeasureSpec.AT_MOST),
-            View.MeasureSpec.makeMeasureSpec(surfaceHeightPx, View.MeasureSpec.AT_MOST)
+    private fun syncTripBannerOverlay() {
+        val overlay = tripBannerOverlay ?: return
+        overlay.setOnCancelListener(onCancelRouteClick)
+        overlay.setOnSecondaryActionListener(onSecondaryTripActionClick)
+        overlay.updateMetrics(surfaceWidthPx, surfaceHeightPx, lastVisibleArea)
+        overlay.updateTrip(
+            active = tripBannerActive,
+            etaText = pendingTripEta,
+            summaryText = pendingTripSummary,
+            destinationText = pendingTripDestination
         )
-        val bannerW = banner.measuredWidth.coerceAtLeast(dp(64))
-        val bannerH = banner.measuredHeight.coerceAtLeast(dp(32))
+        overlay.applyPlacement(computeSpeedClusterReservedWidthPx())
+    }
 
-        val clampedLeft = targetLeft
-            .coerceAtLeast(dp(8))
-            .coerceAtMost((maxBannerRight - bannerW).coerceAtLeast(dp(8)))
-        val targetTop = (safeBottom - dp(12) - bannerH)
-            .coerceAtLeast(safeTop + dp(8))
-            .coerceAtMost((surfaceHeightPx - bannerH - dp(8)).coerceAtLeast(dp(8)))
-
-        lp.gravity = Gravity.TOP or Gravity.START
-        lp.leftMargin = clampedLeft
-        lp.topMargin = targetTop
-        lp.rightMargin = 0
-        lp.bottomMargin = 0
-        banner.layoutParams = lp
+    private fun applyTripBannerPlacement() {
+        val overlay = tripBannerOverlay ?: return
+        overlay.updateMetrics(surfaceWidthPx, surfaceHeightPx, lastVisibleArea)
+        overlay.applyPlacement(computeSpeedClusterReservedWidthPx())
     }
 
     override fun updateTripBanner(
@@ -470,12 +388,13 @@ class MapLibreCarMapEngine(
         summaryText: String?,
         destinationText: String?
     ) {
-        tripBannerActive = active
+        val hasContent = !summaryText.isNullOrBlank() || !etaText.isNullOrBlank() || !destinationText.isNullOrBlank()
+        tripBannerActive = active && hasContent
         pendingTripEta = etaText
         pendingTripSummary = summaryText
         pendingTripDestination = destinationText
         mainHandler.post {
-            applyTripBannerState()
+            syncTripBannerOverlay()
         }
     }
 
@@ -724,8 +643,16 @@ class MapLibreCarMapEngine(
             val mv = MapView(displayContext, options)
             mapView = mv
 
+            val overlay = TurnBannerOverlay(displayContext).also { turnBannerOverlay = it }
+            val turnBanner = overlay.createView()
             val speedCluster = buildSpeedCluster(displayContext)
-            val tripBanner = buildTripBanner(displayContext)
+            val tripOverlay = TripBannerOverlay(displayContext).also {
+                it.setOnCancelListener(onCancelRouteClick)
+                it.setOnSecondaryActionListener(onSecondaryTripActionClick)
+                tripBannerOverlay = it
+            }
+            val tripBanner = tripOverlay.createView()
+
             val container = FrameLayout(displayContext).apply {
                 clipChildren = false
                 clipToPadding = false
@@ -734,6 +661,14 @@ class MapLibreCarMapEngine(
                     FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.MATCH_PARENT,
                         FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+                addView(
+                    turnBanner,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.TOP or Gravity.START
                     )
                 )
                 addView(
@@ -760,8 +695,9 @@ class MapLibreCarMapEngine(
                 detachSurfaceInternal()
                 return@post
             }
+            syncTurnBannerOverlay()
             applySpeedClusterPlacement()
-            applyTripBannerPlacement()
+            syncTripBannerOverlay()
 
             mv.onCreate(null)
             mv.onStart()
@@ -1333,8 +1269,14 @@ class MapLibreCarMapEngine(
         pendingTripEta = null
         pendingTripSummary = null
         pendingTripDestination = null
+        turnBannerActive = false
+        pendingTurnInstruction = null
+        pendingTurnDistance = null
+        pendingTurnSecondary = null
+        pendingManeuverType = Maneuver.TYPE_STRAIGHT
         mainHandler.post {
-            applyTripBannerState()
+            syncTripBannerOverlay()
+            syncTurnBannerOverlay()
             val style = activeStyle ?: return@post
             installOrUpdateRoute(style)
             installOrUpdateTurnArrows(style)
@@ -1382,15 +1324,15 @@ class MapLibreCarMapEngine(
         mapLibreMap = null
         surfaceWidthPx = 0
         surfaceHeightPx = 0
+        turnBannerOverlay?.clear()
+        turnBannerOverlay = null
+        tripBannerOverlay?.clear()
+        tripBannerOverlay = null
         speedClusterContainer = null
         speedValueView = null
         speedPillBackground = null
         speedLimitSignView = null
         speedLimitValueView = null
-        tripBannerContainer = null
-        tripEtaView = null
-        tripSummaryView = null
-        tripDestinationView = null
 
         mapView?.let { mv ->
             try {
