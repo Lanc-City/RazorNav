@@ -21,47 +21,92 @@ class SettingsScreen(
     carContext: CarContext,
     private val settingsManager: SettingsManager = SettingsManager(carContext),
     private val currentLocationProvider: () -> GeoPoint = { GeoPoint(40.0379, -76.3055) },
+    private val onMapStyleChanged: (SettingsManager.MapStyleMode, Boolean) -> Unit = { _, _ -> },
     private val onThemeChanged: (Boolean) -> Unit = {},
     private val onDarkLightsChanged: (Boolean) -> Unit = {},
+    private val onTrafficSignalsChanged: (Boolean) -> Unit = {},
     private val onSpeedAlertSettingsChanged: () -> Unit = {}
 ) : Screen(carContext) {
 
     private fun carIconFromAndroidDrawable(resId: Int): CarIcon =
         CarIcon.Builder(IconCompat.createWithResource(carContext, resId)).build()
 
+    private fun styleDescription(mode: SettingsManager.MapStyleMode): String = when (mode) {
+        SettingsManager.MapStyleMode.DAY -> "Bright daytime style active"
+        SettingsManager.MapStyleMode.DUSK -> "Warm dusk 3D style active"
+        SettingsManager.MapStyleMode.NIGHT -> "Dark vector style active"
+    }
+
     override fun onGetTemplate(): Template {
-        val isDark = settingsManager.isDarkMode
+        val isAutoStyle = settingsManager.isAutoMapStyleEnabled
+        val manualMode = settingsManager.mapStyleMode
+        val effectiveMode = settingsManager.resolveEffectiveMapStyleMode()
         val isDarkLightsEnabled = settingsManager.isDarkModeLightsEnabled
+        val isTrafficSignalsEnabled = settingsManager.isTrafficSignalsEnabled
         val isVoiceEnabled = settingsManager.isVoiceGuidanceEnabled
         val isSpeedAlertEnabled = settingsManager.isSpeedAlertEnabled
         val isSchoolAlertEnabled = settingsManager.isSchoolZoneAlertEnabled
         val isRailroadAlertEnabled = settingsManager.isRailroadAlertEnabled
-        val isTrafficAlertEnabled = settingsManager.isTrafficAlertEnabled
+        val isTrafficFlowEnabled = settingsManager.isTrafficFlowAlertEnabled
+        val isLightTrafficEnabled = settingsManager.isLightTrafficAlertEnabled
+        val isHazardAlertEnabled = settingsManager.isHazardAlertEnabled
         val thresholdMph = settingsManager.speedAlertThresholdMph
         val homeTitle = settingsManager.homeLocation?.title ?: "Not set"
         val workTitle = settingsManager.workLocation?.title ?: "Not set"
 
-        val darkModeRow = Row.Builder()
-            .setTitle("Dark Map Mode")
-            .addText(if (isDark) "Dark vector style active" else "Bright daytime style active")
+        val autoMapStyleRow = Row.Builder()
+            .setTitle("Automatic Map Style")
+            .addText(
+                if (isAutoStyle) {
+                    "Auto switching by time of day (${effectiveMode.label} active)"
+                } else {
+                    "Manual style selection (${manualMode.label})"
+                }
+            )
             .setToggle(
                 Toggle.Builder { enabled ->
-                    settingsManager.isDarkMode = enabled
-                    onThemeChanged(enabled)
+                    settingsManager.isAutoMapStyleEnabled = enabled
+                    val resolved = settingsManager.resolveEffectiveMapStyleMode()
+                    onMapStyleChanged(resolved, enabled)
+                    onThemeChanged(resolved == SettingsManager.MapStyleMode.NIGHT)
                     invalidate()
                 }
-                    .setChecked(isDark)
+                    .setChecked(isAutoStyle)
                     .build()
             )
             .build()
 
+        val mapStyleRow = Row.Builder()
+            .setTitle("Map Style")
+            .addText(
+                if (isAutoStyle) {
+                    "Active: ${effectiveMode.label} (Auto on — tap for manual Day / Dusk / Night)"
+                } else {
+                    "Current: ${manualMode.label} — ${styleDescription(manualMode)} (Tap to switch)"
+                }
+            )
+            .setOnClickListener {
+                if (isAutoStyle) {
+                    settingsManager.isAutoMapStyleEnabled = false
+                    settingsManager.mapStyleMode = effectiveMode
+                    onMapStyleChanged(effectiveMode, false)
+                    onThemeChanged(effectiveMode == SettingsManager.MapStyleMode.NIGHT)
+                } else {
+                    val nextMode = settingsManager.cycleMapStyleMode()
+                    onMapStyleChanged(nextMode, false)
+                    onThemeChanged(nextMode == SettingsManager.MapStyleMode.NIGHT)
+                }
+                invalidate()
+            }
+            .build()
+
         val darkLightsRow = Row.Builder()
-            .setTitle("Street Lights (Dark Mode)")
+            .setTitle("Street Lights (Dusk & Night)")
             .addText(
                 if (isDarkLightsEnabled) {
-                    "Warm road light glow active in dark mode"
+                    "Warm road light glow active in dusk and dark styles"
                 } else {
-                    "Dark mode road lights hidden"
+                    "Dusk and night road lights hidden"
                 }
             )
             .setToggle(
@@ -71,6 +116,20 @@ class SettingsScreen(
                     invalidate()
                 }
                     .setChecked(isDarkLightsEnabled)
+                    .build()
+            )
+            .build()
+
+        val trafficSignalsRow = Row.Builder()
+            .setTitle("Traffic Signals on Map")
+            .addText(if (isTrafficSignalsEnabled) "Showing signal markers along route" else "Signal markers hidden")
+            .setToggle(
+                Toggle.Builder { enabled ->
+                    settingsManager.isTrafficSignalsEnabled = enabled
+                    onTrafficSignalsChanged(enabled)
+                    invalidate()
+                }
+                    .setChecked(isTrafficSignalsEnabled)
                     .build()
             )
             .build()
@@ -121,7 +180,7 @@ class SettingsScreen(
 
         val schoolZoneRow = Row.Builder()
             .setTitle("School Zone Alerts")
-            .addText(if (isSchoolAlertEnabled) "Alerting within ~200m of schools" else "School zone alerts off")
+            .addText(if (isSchoolAlertEnabled) "Alerting ahead of school zones" else "School zone alerts off")
             .setToggle(
                 Toggle.Builder { enabled ->
                     settingsManager.isSchoolZoneAlertEnabled = enabled
@@ -134,7 +193,7 @@ class SettingsScreen(
 
         val railroadRow = Row.Builder()
             .setTitle("Railroad Crossing Alerts")
-            .addText(if (isRailroadAlertEnabled) "Alerting near rail crossings" else "Railroad crossing alerts off")
+            .addText(if (isRailroadAlertEnabled) "Alerting ahead of rail crossings" else "Railroad crossing alerts off")
             .setToggle(
                 Toggle.Builder { enabled ->
                     settingsManager.isRailroadAlertEnabled = enabled
@@ -145,15 +204,41 @@ class SettingsScreen(
             )
             .build()
 
-        val trafficRow = Row.Builder()
-            .setTitle("Traffic Slowdown Alerts")
-            .addText(if (isTrafficAlertEnabled) "Alerting on heavy speed drops" else "Traffic slowdown alerts off")
+        val trafficFlowRow = Row.Builder()
+            .setTitle("Traffic Flow Alerts")
+            .addText(if (isTrafficFlowEnabled) "Alerting on heavy traffic slowdowns" else "Traffic flow alerts off")
             .setToggle(
                 Toggle.Builder { enabled ->
-                    settingsManager.isTrafficAlertEnabled = enabled
+                    settingsManager.isTrafficFlowAlertEnabled = enabled
                     invalidate()
                 }
-                    .setChecked(isTrafficAlertEnabled)
+                    .setChecked(isTrafficFlowEnabled)
+                    .build()
+            )
+            .build()
+
+        val lightTrafficRow = Row.Builder()
+            .setTitle("Light Traffic Alerts")
+            .addText(if (isLightTrafficEnabled) "Alerting on mild/light slowdowns" else "Light traffic alerts off")
+            .setToggle(
+                Toggle.Builder { enabled ->
+                    settingsManager.isLightTrafficAlertEnabled = enabled
+                    invalidate()
+                }
+                    .setChecked(isLightTrafficEnabled)
+                    .build()
+            )
+            .build()
+
+        val hazardReportsRow = Row.Builder()
+            .setTitle("Hazard Report Alerts")
+            .addText(if (isHazardAlertEnabled) "Alerting on reported road hazards" else "Hazard report alerts off")
+            .setToggle(
+                Toggle.Builder { enabled ->
+                    settingsManager.isHazardAlertEnabled = enabled
+                    invalidate()
+                }
+                    .setChecked(isHazardAlertEnabled)
                     .build()
             )
             .build()
@@ -189,14 +274,18 @@ class SettingsScreen(
             .build()
 
         val itemList = ItemList.Builder()
-            .addItem(darkModeRow)
+            .addItem(autoMapStyleRow)
+            .addItem(mapStyleRow)
             .addItem(darkLightsRow)
+            .addItem(trafficSignalsRow)
             .addItem(voiceRow)
             .addItem(speedAlertToggleRow)
             .addItem(speedThresholdRow)
             .addItem(schoolZoneRow)
             .addItem(railroadRow)
-            .addItem(trafficRow)
+            .addItem(trafficFlowRow)
+            .addItem(lightTrafficRow)
+            .addItem(hazardReportsRow)
             .addItem(setHomeRow)
             .addItem(setWorkRow)
             .build()

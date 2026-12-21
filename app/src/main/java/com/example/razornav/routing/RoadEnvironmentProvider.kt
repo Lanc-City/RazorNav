@@ -4,6 +4,9 @@ import android.location.Location
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,7 +28,13 @@ enum class HazardKind {
 data class RoadEnvironmentSnapshot(
     val speedLimitMph: Double?,
     val hazards: List<NearbyHazard>,
-    val trafficSignals: List<GeoPoint> = emptyList()
+    val trafficSignals: List<GeoPoint> = emptyList(),
+    val currentStreetName: String? = null
+)
+
+private data class CachedEntry<T>(
+    val value: T,
+    val timestampMs: Long
 )
 
 class RoadEnvironmentProvider(
@@ -35,35 +44,69 @@ class RoadEnvironmentProvider(
     )
 ) {
 
+    private val snapshotCache = ConcurrentHashMap<String, CachedEntry<RoadEnvironmentSnapshot>>()
+    private val routeSignalsCache = ConcurrentHashMap<String, CachedEntry<List<GeoPoint>>>()
+    private val endpointCooldownUntilMs = ConcurrentHashMap<String, Long>()
+
+    private val snapshotTtlMs = 20_000L
+    private val routeSignalsTtlMs = 120_000L
+
     suspend fun fetchSignalsAlongRoute(
         waypoints: List<GeoPoint>,
         maxCorridorDistanceMeters: Double = 45.0
     ): List<GeoPoint> = withContext(Dispatchers.IO) {
         if (waypoints.size < 2) return@withContext emptyList()
 
-        val minLat = waypoints.minOf { it.latitude } - 0.005
-        val maxLat = waypoints.maxOf { it.latitude } + 0.005
-        val minLon = waypoints.minOf { it.longitude } - 0.005
-        val maxLon = waypoints.maxOf { it.longitude } + 0.005
+        val first = waypoints.first()
+        val last = waypoints.last()
+        val cacheKey = routeKey(first, last, waypoints.size)
+        val now = System.currentTimeMillis()
+        routeSignalsCache[cacheKey]?.let { cached ->
+            if (now - cached.timestampMs < routeSignalsTtlMs) {
+                return@withContext cached.value
+            }
+        }
+
+        var minLat = waypoints.first().latitude
+        var maxLat = waypoints.first().latitude
+        var minLon = waypoints.first().longitude
+        var maxLon = waypoints.first().longitude
+
+        for (pt in waypoints) {
+            minLat = min(minLat, pt.latitude)
+            maxLat = max(maxLat, pt.latitude)
+            minLon = min(minLon, pt.longitude)
+            maxLon = max(maxLon, pt.longitude)
+        }
+
+        val pad = 0.0045
+        val s = minLat - pad
+        val w = minLon - pad
+        val n = maxLat + pad
+        val e = maxLon + pad
 
         val query = """
-            [out:json][timeout:10];
-            node($minLat,$minLon,$maxLat,$maxLon)["highway"="traffic_signals"];
+            [out:json][timeout:6];
+            node($s,$w,$n,$e)["highway"="traffic_signals"];
             out body;
         """.trimIndent()
 
-        val responseText = executeOverpassQuery(query) ?: return@withContext emptyList()
+        val responseText = executeOverpassQuery(query)
+            ?: return@withContext routeSignalsCache[cacheKey]?.value ?: emptyList()
 
-        runCatching {
+        val parsed = runCatching {
             val root = JSONObject(responseText)
             val elements = root.optJSONArray("elements") ?: return@runCatching emptyList()
             val results = mutableListOf<GeoPoint>()
+            val degPad = (maxCorridorDistanceMeters / 111_000.0) + 0.0002
 
             for (i in 0 until elements.length()) {
                 val el = elements.optJSONObject(i) ?: continue
                 val pt = extractGeoPoint(el) ?: continue
                 val nearRoute = waypoints.any { wp ->
-                    distanceMeters(wp, pt) <= maxCorridorDistanceMeters
+                    kotlin.math.abs(wp.latitude - pt.latitude) <= degPad &&
+                            kotlin.math.abs(wp.longitude - pt.longitude) <= degPad &&
+                            distanceMeters(wp, pt) <= maxCorridorDistanceMeters
                 }
                 if (nearRoute && results.none { existing -> distanceMeters(existing, pt) < 15.0 }) {
                     results.add(pt)
@@ -71,18 +114,30 @@ class RoadEnvironmentProvider(
             }
             results
         }.getOrElse { emptyList() }
+
+        routeSignalsCache[cacheKey] = CachedEntry(parsed, now)
+        parsed
     }
 
     suspend fun fetchEnvironment(
         point: GeoPoint,
         speedRadiusMeters: Int = 35,
         hazardRadiusMeters: Int = 220,
-        signalRadiusMeters: Int = 750
+        signalRadiusMeters: Int = 600
     ): RoadEnvironmentSnapshot = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val key = pointKey(point)
+        snapshotCache[key]?.let { cached ->
+            if (now - cached.timestampMs < snapshotTtlMs) {
+                return@withContext cached.value
+            }
+        }
+
         val query = """
-            [out:json][timeout:10];
+            [out:json][timeout:6];
             (
               way(around:$speedRadiusMeters,${point.latitude},${point.longitude})["maxspeed"];
+              way(around:$speedRadiusMeters,${point.latitude},${point.longitude})["highway"]["name"];
               nwr(around:$hazardRadiusMeters,${point.latitude},${point.longitude})["amenity"="school"];
               nwr(around:$hazardRadiusMeters,${point.latitude},${point.longitude})["railway"~"^(level_crossing|crossing)${'$'}"];
               node(around:$signalRadiusMeters,${point.latitude},${point.longitude})["highway"="traffic_signals"];
@@ -91,30 +146,44 @@ class RoadEnvironmentProvider(
         """.trimIndent()
 
         val responseText = executeOverpassQuery(query)
-            ?: return@withContext RoadEnvironmentSnapshot(null, emptyList(), emptyList())
+            ?: return@withContext snapshotCache[key]?.value
+                ?: RoadEnvironmentSnapshot(null, emptyList(), emptyList(), null)
 
-        runCatching {
+        val snapshot = runCatching {
             parseSnapshot(point, responseText)
         }.getOrElse {
-            RoadEnvironmentSnapshot(null, emptyList(), emptyList())
+            snapshotCache[key]?.value
+                ?: RoadEnvironmentSnapshot(null, emptyList(), emptyList(), null)
         }
+
+        snapshotCache[key] = CachedEntry(snapshot, now)
+        snapshot
     }
 
     private fun executeOverpassQuery(query: String): String? {
         val encoded = URLEncoder.encode(query, Charsets.UTF_8.name())
+        val now = System.currentTimeMillis()
+
         for (baseUrl in endpoints) {
+            val cooldownUntil = endpointCooldownUntilMs[baseUrl] ?: 0L
+            if (now < cooldownUntil) continue
+
             val conn = (URL("$baseUrl?data=$encoded").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 6_000
-                readTimeout = 8_000
-                setRequestProperty("User-Agent", "RazorNav-AndroidAuto/1.0")
+                connectTimeout = 4_000
+                readTimeout = 5_500
+                setRequestProperty("User-Agent", "RazorNav-AndroidAuto/0.2")
             }
             try {
-                if (conn.responseCode in 200..299) {
+                val code = conn.responseCode
+                if (code in 200..299) {
                     return conn.inputStream.bufferedReader().use { it.readText() }
                 }
+                if (code == 429 || code in 500..599) {
+                    endpointCooldownUntilMs[baseUrl] = now + 25_000L
+                }
             } catch (_: Exception) {
-                // Try next Overpass endpoint
+                endpointCooldownUntilMs[baseUrl] = now + 10_000L
             } finally {
                 conn.disconnect()
             }
@@ -125,9 +194,11 @@ class RoadEnvironmentProvider(
     private fun parseSnapshot(origin: GeoPoint, jsonText: String): RoadEnvironmentSnapshot {
         val root = JSONObject(jsonText)
         val elements = root.optJSONArray("elements")
-            ?: return RoadEnvironmentSnapshot(null, emptyList(), emptyList())
+            ?: return RoadEnvironmentSnapshot(null, emptyList(), emptyList(), null)
 
         var parsedLimit: Double? = null
+        var closestStreet: String? = null
+        var closestStreetDist = Double.MAX_VALUE
         val hazards = mutableListOf<NearbyHazard>()
         val signals = mutableListOf<GeoPoint>()
 
@@ -144,6 +215,14 @@ class RoadEnvironmentProvider(
 
             val coords = extractGeoPoint(el) ?: continue
             val dist = distanceMeters(origin, coords)
+
+            val roadName = tags.optString("name").trim().takeIf { it.isNotEmpty() }
+            if (kindTag == "way" && tags.optString("highway").isNotBlank() && roadName != null) {
+                if (dist < closestStreetDist) {
+                    closestStreetDist = dist
+                    closestStreet = roadName
+                }
+            }
 
             when {
                 tags.optString("highway") == "traffic_signals" -> {
@@ -184,7 +263,8 @@ class RoadEnvironmentProvider(
         return RoadEnvironmentSnapshot(
             speedLimitMph = parsedLimit,
             hazards = hazards,
-            trafficSignals = signals
+            trafficSignals = signals,
+            currentStreetName = closestStreet
         )
     }
 
@@ -221,4 +301,13 @@ class RoadEnvironmentProvider(
         }
         return if (mph in 5.0..130.0) mph.roundToInt().toDouble() else null
     }
+
+    private fun pointKey(pt: GeoPoint): String {
+        val latBucket = (pt.latitude * 1000.0).roundToInt()
+        val lonBucket = (pt.longitude * 1000.0).roundToInt()
+        return "$latBucket,$lonBucket"
+    }
+
+    private fun routeKey(start: GeoPoint, end: GeoPoint, count: Int): String =
+        "${pointKey(start)}->${pointKey(end)}#$count"
 }

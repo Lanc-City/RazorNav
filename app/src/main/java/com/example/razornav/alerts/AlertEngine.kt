@@ -4,7 +4,8 @@ enum class AlertType {
     SPEED_LIMIT,
     SCHOOL_ZONE,
     RAILROAD_CROSSING,
-    TRAFFIC,
+    TRAFFIC_FLOW,
+    LIGHT_TRAFFIC,
     HAZARD
 }
 

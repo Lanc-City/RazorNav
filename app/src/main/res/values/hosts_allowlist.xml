@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="hosts_allowlist">
+        <item>com.google.android.projection.gearhead</item>
+        <item>com.google.android.carconfiguration.starter</item>
+    </string-array>
+</resources>

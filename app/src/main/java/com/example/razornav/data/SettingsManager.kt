@@ -4,20 +4,71 @@ import android.content.Context
 import androidx.core.content.edit
 import com.example.razornav.routing.GeoPoint
 import com.example.razornav.routing.PlaceCandidate
+import java.util.Calendar
 import kotlin.math.abs
 import org.json.JSONArray
 import org.json.JSONObject
 
 class SettingsManager(context: Context) {
 
+    enum class MapStyleMode(val prefValue: String, val label: String) {
+        DAY("day", "Day"),
+        DUSK("dusk", "Dusk"),
+        NIGHT("night", "Night");
+
+        fun next(): MapStyleMode = entries[(ordinal + 1) % entries.size]
+
+        companion object {
+            fun fromPref(raw: String?): MapStyleMode =
+                entries.firstOrNull { it.prefValue.equals(raw, ignoreCase = true) } ?: DAY
+        }
+    }
+
     private val prefs = context.applicationContext.getSharedPreferences(
         PREFS_NAME,
         Context.MODE_PRIVATE
     )
 
+    var mapStyleMode: MapStyleMode
+        get() {
+            val saved = prefs.getString(KEY_MAP_STYLE_MODE, null)
+            if (saved != null) return MapStyleMode.fromPref(saved)
+            return if (prefs.getBoolean(KEY_DARK_MODE, false)) MapStyleMode.NIGHT else MapStyleMode.DAY
+        }
+        set(value) {
+            prefs.edit {
+                putString(KEY_MAP_STYLE_MODE, value.prefValue)
+                putBoolean(KEY_DARK_MODE, value == MapStyleMode.NIGHT)
+            }
+        }
+
+    var isAutoMapStyleEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_MAP_STYLE, false)
+        set(value) = prefs.edit { putBoolean(KEY_AUTO_MAP_STYLE, value) }
+
     var isDarkMode: Boolean
-        get() = prefs.getBoolean(KEY_DARK_MODE, false)
-        set(value) = prefs.edit { putBoolean(KEY_DARK_MODE, value) }
+        get() = resolveEffectiveMapStyleMode() == MapStyleMode.NIGHT
+        set(value) {
+            mapStyleMode = if (value) MapStyleMode.NIGHT else MapStyleMode.DAY
+        }
+
+    fun resolveEffectiveMapStyleMode(nowMillis: Long = System.currentTimeMillis()): MapStyleMode {
+        if (!isAutoMapStyleEnabled) return mapStyleMode
+        val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+        val minutesOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        return when {
+            minutesOfDay in (6 * 60)..(6 * 60 + 59) -> MapStyleMode.DUSK
+            minutesOfDay in (7 * 60)..(17 * 60 + 29) -> MapStyleMode.DAY
+            minutesOfDay in (17 * 60 + 30)..(19 * 60 + 29) -> MapStyleMode.DUSK
+            else -> MapStyleMode.NIGHT
+        }
+    }
+
+    fun cycleMapStyleMode(): MapStyleMode {
+        val next = mapStyleMode.next()
+        mapStyleMode = next
+        return next
+    }
 
     var isDarkModeLightsEnabled: Boolean
         get() = prefs.getBoolean(KEY_DARK_MODE_LIGHTS, true)
@@ -43,9 +94,17 @@ class SettingsManager(context: Context) {
         get() = prefs.getBoolean(KEY_RAILROAD_ALERT_ENABLED, true)
         set(value) = prefs.edit { putBoolean(KEY_RAILROAD_ALERT_ENABLED, value) }
 
-    var isTrafficAlertEnabled: Boolean
-        get() = prefs.getBoolean(KEY_TRAFFIC_ALERT_ENABLED, true)
-        set(value) = prefs.edit { putBoolean(KEY_TRAFFIC_ALERT_ENABLED, value) }
+    var isTrafficFlowAlertEnabled: Boolean
+        get() = prefs.getBoolean(KEY_TRAFFIC_FLOW_ALERT_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_TRAFFIC_FLOW_ALERT_ENABLED, value) }
+
+    var isLightTrafficAlertEnabled: Boolean
+        get() = prefs.getBoolean(KEY_LIGHT_TRAFFIC_ALERT_ENABLED, false)
+        set(value) = prefs.edit { putBoolean(KEY_LIGHT_TRAFFIC_ALERT_ENABLED, value) }
+
+    var isHazardAlertEnabled: Boolean
+        get() = prefs.getBoolean(KEY_HAZARD_ALERT_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_HAZARD_ALERT_ENABLED, value) }
 
     var speedAlertThresholdMph: Int
         get() {
@@ -163,6 +222,8 @@ class SettingsManager(context: Context) {
         const val DEFAULT_SPEED_THRESHOLD_MPH = 5
 
         private const val PREFS_NAME = "razornav_prefs"
+        private const val KEY_MAP_STYLE_MODE = "map_style_mode"
+        private const val KEY_AUTO_MAP_STYLE = "auto_map_style_enabled"
         private const val KEY_DARK_MODE = "dark_mode"
         private const val KEY_DARK_MODE_LIGHTS = "dark_mode_lights"
         private const val KEY_TRAFFIC_SIGNALS_ENABLED = "traffic_signals_enabled"
@@ -170,7 +231,9 @@ class SettingsManager(context: Context) {
         private const val KEY_SPEED_ALERT_ENABLED = "speed_alert_enabled"
         private const val KEY_SCHOOL_ZONE_ALERT_ENABLED = "school_zone_alert_enabled"
         private const val KEY_RAILROAD_ALERT_ENABLED = "railroad_alert_enabled"
-        private const val KEY_TRAFFIC_ALERT_ENABLED = "traffic_alert_enabled"
+        private const val KEY_TRAFFIC_FLOW_ALERT_ENABLED = "traffic_flow_alert_enabled"
+        private const val KEY_LIGHT_TRAFFIC_ALERT_ENABLED = "light_traffic_alert_enabled"
+        private const val KEY_HAZARD_ALERT_ENABLED = "hazard_alert_enabled"
         private const val KEY_SPEED_ALERT_THRESHOLD_MPH = "speed_alert_threshold_mph"
         private const val KEY_HOME_PLACE = "home_place"
         private const val KEY_WORK_PLACE = "work_place"

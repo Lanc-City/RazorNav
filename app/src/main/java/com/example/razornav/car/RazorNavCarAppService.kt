@@ -5,16 +5,17 @@ import androidx.car.app.CarAppService
 import androidx.car.app.Session
 import androidx.car.app.annotations.RequiresCarApi
 import androidx.car.app.validation.HostValidator
+import com.example.razornav.R
 
-@RequiresCarApi(7)
+@RequiresCarApi(1)
 class RazorNavCarAppService : CarAppService() {
 
     override fun createHostValidator(): HostValidator {
-        return if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+        return if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             HostValidator.ALLOW_ALL_HOSTS_VALIDATOR
         } else {
             HostValidator.Builder(applicationContext)
-                .addAllowedHosts(androidx.car.app.R.array.hosts_allowlist_sample)
+                .addAllowedHosts(R.array.hosts_allowlist)
                 .build()
         }
     }

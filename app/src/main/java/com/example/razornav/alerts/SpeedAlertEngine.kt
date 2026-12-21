@@ -21,7 +21,7 @@ class SpeedAlertEngine(
     private var toneGenerator: ToneGenerator? = createToneGenerator()
 
     private var lastSpeedAlertMs: Long = 0L
-    private var lastGeneralAlertMs: Long = 0L
+    private val lastTypeAlertMs = mutableMapOf<AlertType, Long>()
 
     private fun createToneGenerator(): ToneGenerator? {
         if (isReleased) return null
@@ -58,9 +58,18 @@ class SpeedAlertEngine(
     override fun triggerAlert(type: AlertType, message: String, playChime: Boolean) {
         if (isReleased) return
         val now = SystemClock.elapsedRealtime()
-        if (type != AlertType.SPEED_LIMIT && now - lastGeneralAlertMs < 8_000L) return
+        val minIntervalMs = when (type) {
+            AlertType.SPEED_LIMIT -> cooldownMs
+            AlertType.SCHOOL_ZONE, AlertType.RAILROAD_CROSSING -> 20_000L
+            AlertType.TRAFFIC_FLOW -> 45_000L
+            AlertType.LIGHT_TRAFFIC -> 60_000L
+            AlertType.HAZARD -> 25_000L
+        }
+
         if (type != AlertType.SPEED_LIMIT) {
-            lastGeneralAlertMs = now
+            val prev = lastTypeAlertMs[type] ?: 0L
+            if (now - prev < minIntervalMs) return
+            lastTypeAlertMs[type] = now
         }
 
         mainHandler.post {
@@ -77,7 +86,7 @@ class SpeedAlertEngine(
 
     override fun resetCooldowns() {
         lastSpeedAlertMs = 0L
-        lastGeneralAlertMs = 0L
+        lastTypeAlertMs.clear()
     }
 
     private fun playAlertChime(type: AlertType) {
@@ -88,7 +97,7 @@ class SpeedAlertEngine(
             AlertType.SPEED_LIMIT -> ToneGenerator.TONE_PROP_BEEP2
             AlertType.RAILROAD_CROSSING -> ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD
             AlertType.SCHOOL_ZONE -> ToneGenerator.TONE_PROP_BEEP
-            AlertType.TRAFFIC, AlertType.HAZARD -> ToneGenerator.TONE_PROP_PROMPT
+            AlertType.TRAFFIC_FLOW, AlertType.LIGHT_TRAFFIC, AlertType.HAZARD -> ToneGenerator.TONE_PROP_PROMPT
         }
 
         runCatching { tg.startTone(tone, 220) }

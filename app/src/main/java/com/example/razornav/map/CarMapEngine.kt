@@ -2,6 +2,7 @@ package com.example.razornav.map
 
 import android.graphics.Rect
 import androidx.car.app.SurfaceContainer
+import com.example.razornav.data.SettingsManager
 import com.example.razornav.routing.GeoPoint
 import com.example.razornav.routing.PlaceCandidate
 
@@ -29,6 +30,10 @@ interface CarMapEngine {
     fun zoomIn()
     fun zoomOut()
     fun recenter()
+    fun setMapStyleMode(mode: SettingsManager.MapStyleMode) {
+        setDarkMode(mode == SettingsManager.MapStyleMode.NIGHT)
+    }
+    fun setAutoMapStyleEnabled(enabled: Boolean) {}
     fun setDarkMode(enabled: Boolean)
     fun setDarkModeLightsEnabled(enabled: Boolean)
     fun destroy()

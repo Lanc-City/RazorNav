@@ -19,5 +19,10 @@ data class RoutePlan(
 )
 
 interface RouteProvider {
-    suspend fun calculateRoute(origin: GeoPoint, destination: GeoPoint): Result<RoutePlan>
+    suspend fun calculateRoute(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        bearingDegrees: Float? = null,
+        isReroute: Boolean = false
+    ): Result<RoutePlan>
 }

@@ -1,3 +1,5 @@
+@file:Suppress("SpellCheckingInspection")
+
 package com.example.razornav.map
 
 import android.content.Context
@@ -22,10 +24,15 @@ import androidx.core.view.isVisible
 
 class TripBannerOverlay(private val displayContext: Context) {
 
+    private enum class SizeTier {
+        COMPACT_PILL,
+        MEDIUM_CARD,
+        FULL_CARD
+    }
+
     private var bannerContainer: LinearLayout? = null
     private var summaryView: TextView? = null
     private var etaView: TextView? = null
-    private var destinationView: TextView? = null
     private var actionRowContainer: LinearLayout? = null
     private var cancelButtonView: ImageView? = null
 
@@ -34,88 +41,68 @@ class TripBannerOverlay(private val displayContext: Context) {
     private var pendingEta: String? = null
     private var pendingDestination: String? = null
     private var onCancelClick: (() -> Unit)? = null
+    private var onSecondaryActionClick: (() -> Unit)? = null
 
     private var surfaceWidthPx: Int = 0
     private var surfaceHeightPx: Int = 0
     private var lastVisibleArea: Rect? = null
+    private var lastReservedRightWidthPx: Int = -1
+    private var activeTier: SizeTier = SizeTier.MEDIUM_CARD
+    private var closeBitmap: Bitmap? = null
 
-    private fun dp(value: Int): Int =
+    private fun dp(value: Float): Int =
         TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
-            value.toFloat(),
+            value,
             displayContext.resources.displayMetrics
         ).toInt()
 
+    private fun dp(value: Int): Int = dp(value.toFloat())
+
     fun setOnCancelListener(listener: (() -> Unit)?) {
         onCancelClick = listener
+        val clickable = listener != null
+        cancelButtonView?.apply {
+            isClickable = clickable
+            isFocusable = clickable
+            setOnClickListener(if (clickable) View.OnClickListener { onCancelClick?.invoke() } else null)
+        }
     }
 
     fun setOnSecondaryActionListener(listener: (() -> Unit)?) {
-        // Secondary quick actions intentionally omitted for now.
+        onSecondaryActionClick = listener
+        val clickable = listener != null
+        bannerContainer?.apply {
+            isClickable = clickable
+            isFocusable = clickable
+            setOnClickListener(if (clickable) View.OnClickListener { onSecondaryActionClick?.invoke() } else null)
+        }
     }
 
     fun createView(): LinearLayout {
-        val cardBg = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(20).toFloat()
-            setColor("#F416191E".toColorInt())
-            setStroke(dp(1), "#2F3642".toColorInt())
-        }
-
-        val actionChipBg = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor("#26FFFFFF".toColorInt())
-        }
+        val closeIcon = closeBitmap ?: createCloseBitmap().also { closeBitmap = it }
 
         val summaryTv = TextView(displayContext).apply {
-            setTextColor("#4ADE80".toColorInt())
-            textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
         }
 
         val etaTv = TextView(displayContext).apply {
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            maxLines = 1
-            includeFontPadding = false
-        }
-
-        val destTv = TextView(displayContext).apply {
-            setTextColor("#CBD5E1".toColorInt())
-            textSize = 12.5f
+            setTextColor("#E6E8EB".toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
         }
 
-        val metaRow = LinearLayout(displayContext).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(
-                etaTv,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            )
-            addView(
-                destTv,
-                LinearLayout.LayoutParams(
-                    0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    1f
-                ).apply {
-                    leftMargin = dp(6)
-                }
-            )
-        }
-
         val textColumn = LinearLayout(displayContext).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
             addView(
                 summaryTv,
                 LinearLayout.LayoutParams(
@@ -124,63 +111,157 @@ class TripBannerOverlay(private val displayContext: Context) {
                 )
             )
             addView(
-                metaRow,
+                etaTv,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    topMargin = dp(3)
+                    topMargin = dp(2)
                 }
             )
         }
 
         val cancelBtn = ImageView(displayContext).apply {
-            background = actionChipBg
-            setImageBitmap(createCloseBitmap())
+            setImageBitmap(closeIcon)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            setOnClickListener { onCancelClick?.invoke() }
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            contentDescription = "Cancel route"
         }
 
         val actionRow = LinearLayout(displayContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(cancelBtn, LinearLayout.LayoutParams(dp(34), dp(34)))
+            addView(cancelBtn, LinearLayout.LayoutParams(dp(32), dp(32)))
         }
 
         val card = LinearLayout(displayContext).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardBg
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            isClickable = false
-            isFocusable = false
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             isVisible = false
-            addView(
-                textColumn,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            )
             addView(
                 actionRow,
                 LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    topMargin = dp(10)
+                    rightMargin = dp(12)
                 }
+            )
+            addView(
+                textColumn,
+                LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f
+                )
             )
         }
 
         bannerContainer = card
         summaryView = summaryTv
         etaView = etaTv
-        destinationView = destTv
         actionRowContainer = actionRow
         cancelButtonView = cancelBtn
+
+        applyTheme()
+        applyTierStyle(SizeTier.MEDIUM_CARD)
+        setOnCancelListener(onCancelClick)
+        setOnSecondaryActionListener(onSecondaryActionClick)
         applyState()
         return card
+    }
+
+    private fun applyTheme() {
+        val card = bannerContainer ?: return
+        val closeBtn = cancelButtonView
+        val sumTv = summaryView
+        val etaTv = etaView
+
+        val cardFill = "#E61C1E21".toColorInt()
+        val cardStroke = "#33FFFFFF".toColorInt()
+        val closeFill = "#262A30".toColorInt()
+        val metaColor = "#E6E8EB".toColorInt()
+
+        card.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(28).toFloat()
+            setColor(cardFill)
+            setStroke(dp(1), cardStroke)
+        }
+
+        closeBtn?.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(closeFill)
+        }
+
+        sumTv?.setTextColor(Color.WHITE)
+        etaTv?.setTextColor(metaColor)
+    }
+
+    private fun applyTierStyle(tier: SizeTier) {
+        val card = bannerContainer ?: return
+        val sumTv = summaryView ?: return
+        val etaTv = etaView ?: return
+        val actionRow = actionRowContainer ?: return
+        val cancelBtn = cancelButtonView ?: return
+
+        activeTier = tier
+        when (tier) {
+            SizeTier.FULL_CARD -> {
+                card.minimumHeight = dp(64)
+                card.setPadding(dp(16), dp(14), dp(22), dp(14))
+                actionRow.isVisible = true
+                val btnLp = cancelBtn.layoutParams as? LinearLayout.LayoutParams
+                if (btnLp != null) {
+                    btnLp.width = dp(36)
+                    btnLp.height = dp(36)
+                    cancelBtn.layoutParams = btnLp
+                }
+                val rowLp = actionRow.layoutParams as? LinearLayout.LayoutParams
+                if (rowLp != null) {
+                    rowLp.rightMargin = dp(14)
+                    actionRow.layoutParams = rowLp
+                }
+                sumTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                etaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            }
+
+            SizeTier.MEDIUM_CARD -> {
+                card.minimumHeight = dp(56)
+                card.setPadding(dp(14), dp(12), dp(18), dp(12))
+                actionRow.isVisible = true
+                val btnLp = cancelBtn.layoutParams as? LinearLayout.LayoutParams
+                if (btnLp != null) {
+                    btnLp.width = dp(32)
+                    btnLp.height = dp(32)
+                    cancelBtn.layoutParams = btnLp
+                }
+                val rowLp = actionRow.layoutParams as? LinearLayout.LayoutParams
+                if (rowLp != null) {
+                    rowLp.rightMargin = dp(12)
+                    actionRow.layoutParams = rowLp
+                }
+                sumTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                etaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            }
+
+            SizeTier.COMPACT_PILL -> {
+                card.minimumHeight = dp(40)
+                card.setPadding(dp(14), dp(8), dp(14), dp(8))
+                actionRow.isVisible = false
+                sumTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                etaTv.isVisible = false
+            }
+        }
+    }
+
+    private fun resolveSizeTier(visibleWidthPx: Int, reservedRightWidthPx: Int): SizeTier {
+        if (surfaceWidthPx <= 0 || visibleWidthPx <= 0) return SizeTier.MEDIUM_CARD
+        val usableWidth = visibleWidthPx - reservedRightWidthPx
+        val isCompactPane = visibleWidthPx < (surfaceWidthPx * 0.48f).toInt() || usableWidth < dp(235)
+        if (isCompactPane) return SizeTier.COMPACT_PILL
+        val isFullPane = visibleWidthPx >= (surfaceWidthPx * 0.78f).toInt() && visibleWidthPx >= dp(460)
+        return if (isFullPane) SizeTier.FULL_CARD else SizeTier.MEDIUM_CARD
     }
 
     fun updateTrip(
@@ -189,11 +270,15 @@ class TripBannerOverlay(private val displayContext: Context) {
         summaryText: String?,
         destinationText: String?
     ) {
-        val hasContent = !summaryText.isNullOrBlank() || !etaText.isNullOrBlank() || !destinationText.isNullOrBlank()
+        val cleanSummary = summaryText?.trim()?.takeIf { it.isNotBlank() }
+        val cleanEta = etaText?.trim()?.takeIf { it.isNotBlank() }
+        val cleanDest = destinationText?.trim()?.takeIf { it.isNotBlank() }
+
+        val hasContent = cleanSummary != null || cleanEta != null || cleanDest != null
         isActive = active && hasContent
-        pendingEta = etaText
-        pendingSummary = summaryText
-        pendingDestination = destinationText
+        pendingSummary = cleanSummary
+        pendingEta = cleanEta
+        pendingDestination = cleanDest
         applyState()
     }
 
@@ -201,14 +286,14 @@ class TripBannerOverlay(private val displayContext: Context) {
         surfaceWidthPx = surfaceWidth
         surfaceHeightPx = surfaceHeight
         lastVisibleArea = visibleArea?.let { Rect(it) }
-        applyPlacement()
+        val reserved = if (lastReservedRightWidthPx >= 0) lastReservedRightWidthPx else dp(72)
+        applyPlacement(reserved)
     }
 
     fun applyState() {
         val card = bannerContainer ?: return
         val sumTv = summaryView ?: return
         val etaTv = etaView ?: return
-        val destTv = destinationView ?: return
 
         if (!isActive) {
             card.isVisible = false
@@ -216,24 +301,44 @@ class TripBannerOverlay(private val displayContext: Context) {
         }
 
         val summary = pendingSummary.orEmpty()
-        sumTv.text = summary
-        sumTv.isVisible = summary.isNotBlank()
-
         val eta = pendingEta.orEmpty()
-        etaTv.text = eta
-        etaTv.isVisible = eta.isNotBlank()
-
         val dest = pendingDestination.orEmpty()
-        destTv.text = if (eta.isNotBlank() && dest.isNotBlank()) "• $dest" else dest
-        destTv.isVisible = dest.isNotBlank()
 
-        card.isVisible = sumTv.isVisible || etaTv.isVisible || destTv.isVisible
-        applyPlacement()
+        val primaryText = if (activeTier == SizeTier.COMPACT_PILL) {
+            when {
+                summary.isNotBlank() && eta.isNotBlank() -> "$summary • $eta"
+                summary.isNotBlank() -> summary
+                else -> eta
+            }
+        } else {
+            summary.ifBlank { eta }
+        }
+        sumTv.text = primaryText
+        sumTv.isVisible = primaryText.isNotBlank()
+
+        val secondLine = when {
+            eta.isNotBlank() && dest.isNotBlank() -> "$eta • $dest"
+            eta.isNotBlank() -> eta
+            dest.isNotBlank() && summary.isNotBlank() -> dest
+            else -> ""
+        }
+        etaTv.text = secondLine
+        etaTv.isVisible = activeTier != SizeTier.COMPACT_PILL && secondLine.isNotBlank()
+
+        card.isVisible = sumTv.isVisible || etaTv.isVisible
+        val reserved = if (lastReservedRightWidthPx >= 0) lastReservedRightWidthPx else dp(72)
+        applyPlacement(reserved)
     }
 
-    fun applyPlacement(reservedRightWidthPx: Int = dp(68)) {
+    fun applyPlacement(reservedRightWidthPx: Int = dp(72)) {
+        lastReservedRightWidthPx = reservedRightWidthPx
         val card = bannerContainer ?: return
-        if (!card.isVisible) return
+        val sumTv = summaryView ?: return
+        val etaTv = etaView ?: return
+        if (!isActive) {
+            card.isVisible = false
+            return
+        }
         val lp = card.layoutParams as? FrameLayout.LayoutParams ?: return
         if (surfaceWidthPx <= 0 || surfaceHeightPx <= 0) return
 
@@ -247,36 +352,81 @@ class TripBannerOverlay(private val displayContext: Context) {
         val safeBottom = if (hasValidRect) rect.bottom else surfaceHeightPx
         val visibleWidth = if (hasValidRect) rect.width() else surfaceWidthPx
 
+        val targetTier = resolveSizeTier(visibleWidth, reservedRightWidthPx)
+        if (targetTier != activeTier) {
+            applyTierStyle(targetTier)
+        }
+
+        val summary = pendingSummary.orEmpty()
+        val eta = pendingEta.orEmpty()
+        val dest = pendingDestination.orEmpty()
+
+        val primaryText = if (activeTier == SizeTier.COMPACT_PILL) {
+            when {
+                summary.isNotBlank() && eta.isNotBlank() -> "$summary • $eta"
+                summary.isNotBlank() -> summary
+                else -> eta
+            }
+        } else {
+            summary.ifBlank { eta }
+        }
+        sumTv.text = primaryText
+        sumTv.isVisible = primaryText.isNotBlank()
+
+        val secondLine = when {
+            eta.isNotBlank() && dest.isNotBlank() -> "$eta • $dest"
+            eta.isNotBlank() -> eta
+            dest.isNotBlank() && summary.isNotBlank() -> dest
+            else -> ""
+        }
+        etaTv.text = secondLine
+        etaTv.isVisible = activeTier != SizeTier.COMPACT_PILL && secondLine.isNotBlank()
+
+        card.isVisible = sumTv.isVisible || etaTv.isVisible
+        if (!card.isVisible) return
+
+        val extraInset = if (hasValidRect && rect.left > dp(180)) dp(16) else dp(12)
         val targetLeft = if (hasValidRect) {
-            safeLeft + dp(12)
+            safeLeft + extraInset
         } else if (isLandscape) {
             dp(96)
         } else {
             dp(16)
         }
 
-        val showActionRow = visibleWidth >= dp(170)
-        actionRowContainer?.isVisible = showActionRow
-
+        val minBannerWidth = when (activeTier) {
+            SizeTier.FULL_CARD -> dp(240)
+            SizeTier.MEDIUM_CARD -> dp(180)
+            SizeTier.COMPACT_PILL -> dp(120)
+        }
         val maxBannerRight = (safeRight - reservedRightWidthPx)
-            .coerceAtLeast(targetLeft + dp(165))
-        val desiredMaxWidth = (surfaceWidthPx * 0.86f).toInt().coerceAtLeast(dp(165))
+            .coerceAtLeast(targetLeft + minBannerWidth)
         val maxAvailableWidth = (maxBannerRight - targetLeft)
-            .coerceIn(dp(160), desiredMaxWidth)
+            .coerceIn(minBannerWidth, (visibleWidth * 0.88f).toInt().coerceAtLeast(minBannerWidth))
+        val minBannerHeight = when (activeTier) {
+            SizeTier.FULL_CARD -> dp(64)
+            SizeTier.MEDIUM_CARD -> dp(56)
+            SizeTier.COMPACT_PILL -> dp(40)
+        }
+        val maxBannerHeight = when (activeTier) {
+            SizeTier.FULL_CARD -> dp(74)
+            SizeTier.MEDIUM_CARD -> dp(64)
+            SizeTier.COMPACT_PILL -> dp(46)
+        }
 
         card.measure(
             View.MeasureSpec.makeMeasureSpec(maxAvailableWidth, View.MeasureSpec.AT_MOST),
-            View.MeasureSpec.makeMeasureSpec(surfaceHeightPx, View.MeasureSpec.AT_MOST)
+            View.MeasureSpec.makeMeasureSpec(maxBannerHeight, View.MeasureSpec.AT_MOST)
         )
-        val bannerW = card.measuredWidth.coerceAtLeast(dp(160))
-        val bannerH = card.measuredHeight.coerceAtLeast(dp(44))
+        val bannerW = card.measuredWidth.coerceAtLeast(minBannerWidth)
+        val bannerH = card.measuredHeight.coerceIn(minBannerHeight, maxBannerHeight)
 
         val clampedLeft = targetLeft
-            .coerceAtLeast(safeLeft + dp(8))
-            .coerceAtMost((maxBannerRight - bannerW).coerceAtLeast(safeLeft + dp(8)))
-        val targetTop = (safeBottom - dp(24) - bannerH)
+            .coerceAtLeast(safeLeft + dp(10))
+            .coerceAtMost((maxBannerRight - bannerW).coerceAtLeast(safeLeft + dp(10)))
+        val targetTop = (safeBottom - dp(18) - bannerH)
             .coerceAtLeast(safeTop + dp(10))
-            .coerceAtMost((surfaceHeightPx - bannerH - dp(20)).coerceAtLeast(safeTop + dp(10)))
+            .coerceAtMost((surfaceHeightPx - bannerH - dp(14)).coerceAtLeast(safeTop + dp(10)))
 
         lp.gravity = Gravity.TOP or Gravity.START
         lp.leftMargin = clampedLeft
@@ -307,6 +457,14 @@ class TripBannerOverlay(private val displayContext: Context) {
                 }
             }
         }
+
+        if (onSecondaryActionClick != null) {
+            val cardRect = Rect()
+            if (card.getGlobalVisibleRect(cardRect) && cardRect.contains(x.toInt(), y.toInt())) {
+                onSecondaryActionClick?.invoke()
+                return true
+            }
+        }
         return false
     }
 
@@ -314,7 +472,6 @@ class TripBannerOverlay(private val displayContext: Context) {
         bannerContainer = null
         summaryView = null
         etaView = null
-        destinationView = null
         actionRowContainer = null
         cancelButtonView = null
         isActive = false
@@ -322,7 +479,12 @@ class TripBannerOverlay(private val displayContext: Context) {
         pendingEta = null
         pendingDestination = null
         onCancelClick = null
+        onSecondaryActionClick = null
         lastVisibleArea = null
+        lastReservedRightWidthPx = -1
+        activeTier = SizeTier.MEDIUM_CARD
+        closeBitmap?.let { if (!it.isRecycled) it.recycle() }
+        closeBitmap = null
     }
 
     private fun createCloseBitmap(): Bitmap {
@@ -332,10 +494,10 @@ class TripBannerOverlay(private val displayContext: Context) {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             style = Paint.Style.STROKE
-            strokeWidth = 5f
+            strokeWidth = 4.5f
             strokeCap = Paint.Cap.ROUND
         }
-        val inset = 13f
+        val inset = 14f
         canvas.drawLine(inset, inset, size - inset, size - inset, paint)
         canvas.drawLine(size - inset, inset, inset, size - inset, paint)
         return bitmap
