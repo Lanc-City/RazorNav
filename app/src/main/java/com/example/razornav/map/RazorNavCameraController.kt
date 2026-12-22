@@ -43,7 +43,7 @@ class RazorNavCameraController {
         is3DEnabled = enabled
     }
 
-    /** Phone side only. Tightens the driving camera while navigating. */
+    /** Phone side only. Applies Waze-like driving framing while navigating. */
     fun setPhoneCloseUpEnabled(enabled: Boolean) {
         isPhoneCloseUpEnabled = enabled
     }
@@ -91,7 +91,7 @@ class RazorNavCameraController {
             0.0
         }
 
-        // Close-up speed curve: residential -> city/arterial -> highway.
+        // Balanced driving speed curve: residential -> city/arterial -> highway.
         val speedZoom = when {
             speedMph <= 25.0 -> ZOOM_RESIDENTIAL
             speedMph < 29.0 -> lerp(ZOOM_RESIDENTIAL, ZOOM_CITY, (speedMph - 25.0) / 4.0)
@@ -102,8 +102,6 @@ class RazorNavCameraController {
         val baseZoom = speedZoom + zoomBoost + phoneBoost
 
         // Steep Waze-style driving tilt: ~45 deg stopped, 57 deg when moving.
-        // The phone close-up adds tilt in idle and in navigation. Wide car
-        // displays get extra tilt to match the Waze car view.
         val tiltBoost = when {
             isPhoneCloseUpEnabled -> PHONE_CLOSE_UP_TILT_BOOST
             isWidescreenDisplay() -> WIDESCREEN_TILT_BOOST
@@ -119,7 +117,7 @@ class RazorNavCameraController {
                 TILT_STOPPED,
                 TILT_DRIVING,
                 (speedMph - STOPPED_TILT_MAX_MPH) /
-                    (DRIVING_TILT_FULL_MPH - STOPPED_TILT_MAX_MPH)
+                        (DRIVING_TILT_FULL_MPH - STOPPED_TILT_MAX_MPH)
             ) + tiltBoost
         } else {
             TILT_DRIVING + tiltBoost
@@ -127,8 +125,8 @@ class RazorNavCameraController {
 
         val maneuverDistance = distanceToNextManeuverMeters
         val inManeuverZone = isNavigating &&
-            maneuverDistance != null &&
-            maneuverDistance in 0.0..MANEUVER_PUNCH_DISTANCE_M
+                maneuverDistance != null &&
+                maneuverDistance in 0.0..MANEUVER_PUNCH_DISTANCE_M
         if (!inManeuverZone) {
             val targetZoom = baseZoom.coerceIn(MIN_ZOOM, maxNavZoom)
             val targetTilt = if (is3DEnabled) baseTilt.coerceIn(0.0, MAX_TILT) else 0.0
@@ -137,13 +135,17 @@ class RazorNavCameraController {
 
         val closeness = 1.0 - (maneuverDistance!! / MANEUVER_PUNCH_DISTANCE_M).coerceIn(0.0, 1.0)
         val strength = closeness * closeness * (3.0 - 2.0 * closeness)
-        val maneuverZoom = (if (zoomBoost > 0.0) ZOOM_MANEUVER_WIDESCREEN else ZOOM_MANEUVER) + phoneBoost
+        val maneuverZoom = if (isPhoneCloseUpEnabled) {
+            minOf(baseZoom, ZOOM_MANEUVER_PHONE)
+        } else {
+            (if (zoomBoost > 0.0) ZOOM_MANEUVER_WIDESCREEN else ZOOM_MANEUVER) + phoneBoost
+        }
         val maneuverTilt = if (is3DEnabled) TILT_MANEUVER + tiltBoost else 0.0
-        val targetZoom = lerp(baseZoom, max(baseZoom, maneuverZoom), strength)
+        val targetZoom = lerp(baseZoom, maneuverZoom, strength)
         val targetTilt = lerp(baseTilt, maneuverTilt, strength)
 
         return targetZoom.coerceIn(MIN_ZOOM, maxNavZoom) to
-            targetTilt.coerceIn(0.0, MAX_TILT)
+                targetTilt.coerceIn(0.0, MAX_TILT)
     }
 
     fun computePadding(): CameraPaddingInsets {
@@ -314,15 +316,16 @@ class RazorNavCameraController {
         const val WIDESCREEN_ZOOM_BOOST: Double = 1.6
         const val WIDESCREEN_TILT_BOOST: Double = 5.0
         const val PUCK_TOP_PADDING_FRACTION: Double = 0.58
-        const val PUCK_TOP_PADDING_FRACTION_PHONE: Double = 0.56
-        const val PHONE_CLOSE_UP_ZOOM_BOOST: Double = 1.70
-        const val PHONE_CLOSE_UP_TILT_BOOST: Double = 5.0
-        const val PHONE_MAX_NAV_ZOOM: Double = 19.50
+        const val PUCK_TOP_PADDING_FRACTION_PHONE: Double = 0.55
+        const val PHONE_CLOSE_UP_ZOOM_BOOST: Double = 0.25
+        const val PHONE_CLOSE_UP_TILT_BOOST: Double = 4.0
+        const val PHONE_MAX_NAV_ZOOM: Double = 17.40
         const val CAR_LEFT_PADDING_FRACTION: Double = 0.04
-        const val ZOOM_RESIDENTIAL: Double = 17.6
-        const val ZOOM_CITY: Double = 16.8
-        const val ZOOM_HIGHWAY: Double = 15.8
+        const val ZOOM_RESIDENTIAL: Double = 16.4
+        const val ZOOM_CITY: Double = 15.8
+        const val ZOOM_HIGHWAY: Double = 15.0
         const val ZOOM_MANEUVER: Double = 18.2
+        const val ZOOM_MANEUVER_PHONE: Double = 16.2
         const val ZOOM_MANEUVER_WIDESCREEN: Double = 19.2
         const val TILT_STOPPED: Double = 45.0
         const val TILT_DRIVING: Double = 57.0

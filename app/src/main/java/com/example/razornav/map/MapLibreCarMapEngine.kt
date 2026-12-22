@@ -53,6 +53,7 @@ import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
+import org.maplibre.android.geometry.LatLngBounds
 import org.maplibre.android.location.LocationComponentActivationOptions
 import org.maplibre.android.location.LocationComponentOptions
 import org.maplibre.android.location.modes.CameraMode
@@ -115,7 +116,8 @@ class MapLibreCarMapEngine(
     private var boundLocationStyle: Style? = null
     private var styleGeneration: Int = 0
 
-    private val cameraController = RazorNavCameraController()
+    private val phoneCameraController = RazorNavCameraController()
+    private val carCameraController = AndroidAutoCameraController()
     private val trafficMapOverlay = TrafficMapOverlay()
     private val mapBrandingOverlay = MapBrandingOverlay()
     private var currentManeuverApproach: ManeuverApproachInfo? = null
@@ -228,9 +230,106 @@ class MapLibreCarMapEngine(
     private val isNavigatingActive: Boolean
         get() = currentRouteWaypoints.size >= 2
 
+    private fun isCameraFollowing(): Boolean =
+        if (phoneThemeEnabled) phoneCameraController.isFollowing()
+        else carCameraController.isFollowing()
+
+    private fun setCamera3DEnabled(enabled: Boolean) {
+        phoneCameraController.set3DEnabled(enabled)
+        carCameraController.set3DEnabled(enabled)
+    }
+
+    private fun setCameraNavigating(navigating: Boolean) {
+        phoneCameraController.setNavigating(navigating)
+        carCameraController.setNavigating(navigating)
+    }
+
+    private fun updateCameraSurfaceSize(widthPx: Int, heightPx: Int) {
+        phoneCameraController.updateSurfaceSize(widthPx, heightPx)
+        carCameraController.updateSurfaceSize(widthPx, heightPx)
+    }
+
+    private fun updateCameraVisibleArea(rect: Rect?) {
+        phoneCameraController.updateVisibleArea(rect)
+        carCameraController.updateVisibleArea(rect)
+    }
+
+    private fun onCameraUserGesture() {
+        phoneCameraController.onUserGesture()
+        carCameraController.onUserGesture()
+    }
+
+    private fun onCameraRoutePreviewRequested() {
+        phoneCameraController.onRoutePreviewRequested()
+        carCameraController.onRoutePreviewRequested()
+    }
+
+    private fun resumeCameraFollowing() {
+        phoneCameraController.resumeFollowing()
+        carCameraController.resumeFollowing()
+    }
+
+    private fun computeCameraTargets(
+        speedMps: Float,
+        distanceToNextManeuverMeters: Double?,
+        isNavigating: Boolean
+    ): Pair<Double, Double> =
+        if (phoneThemeEnabled) {
+            phoneCameraController.computeWazeTargets(
+                speedMps = speedMps,
+                distanceToNextManeuverMeters = distanceToNextManeuverMeters,
+                isNavigating = isNavigating
+            )
+        } else {
+            carCameraController.computeWazeTargets(
+                speedMps = speedMps,
+                distanceToNextManeuverMeters = distanceToNextManeuverMeters,
+                isNavigating = isNavigating
+            )
+        }
+
+    private fun computeCameraPadding(): CameraPaddingInsets =
+        if (phoneThemeEnabled) phoneCameraController.computePadding()
+        else carCameraController.computePadding()
+
+    private fun projectCameraSegment(
+        pointLat: Double,
+        pointLng: Double,
+        originLat: Double,
+        originLng: Double,
+        start: GeoPoint,
+        end: GeoPoint,
+        metersPerDegLat: Double,
+        metersPerDegLng: Double
+    ): SegmentProjection =
+        if (phoneThemeEnabled) {
+            phoneCameraController.projectOntoSegment(
+                pointLat, pointLng, originLat, originLng, start, end, metersPerDegLat, metersPerDegLng
+            )
+        } else {
+            carCameraController.projectOntoSegment(
+                pointLat, pointLng, originLat, originLng, start, end, metersPerDegLat, metersPerDegLng
+            )
+        }
+
+    private fun clipCameraRouteBehindPuck(
+        puckPos: LatLng,
+        waypoints: List<GeoPoint>
+    ): List<GeoPoint> =
+        if (phoneThemeEnabled) phoneCameraController.clipRouteBehindPuck(puckPos, waypoints)
+        else carCameraController.clipRouteBehindPuck(puckPos, waypoints)
+
+    private fun buildCameraBounds(points: List<LatLng>): LatLngBounds? =
+        if (phoneThemeEnabled) phoneCameraController.buildBounds(points)
+        else carCameraController.buildBounds(points)
+
+    private fun cameraAngleDelta(fromDeg: Double, toDeg: Double): Double =
+        if (phoneThemeEnabled) phoneCameraController.shortestAngleDelta(fromDeg, toDeg)
+        else carCameraController.shortestAngleDelta(fromDeg, toDeg)
+
     init {
         MapLibre.getInstance(context)
-        cameraController.set3DEnabled(cameraViewMode == CameraViewMode.MODE_3D)
+        setCamera3DEnabled(cameraViewMode == CameraViewMode.MODE_3D)
         trafficMapOverlay.setDarkMode(isDarkMode)
     }
 
@@ -269,7 +368,7 @@ class MapLibreCarMapEngine(
     private fun hasCameraConverged(): Boolean {
         val zoomDiff = abs(desiredZoom - smoothedZoom)
         val tiltDiff = abs(desiredTilt - smoothedTilt)
-        val brgDiff = abs(cameraController.shortestAngleDelta(smoothedBearing, desiredBearing))
+        val brgDiff = abs(cameraAngleDelta(smoothedBearing, desiredBearing))
         val posDiff = distanceMetersBetween(
             GeoPoint(smoothedTargetLatLng.latitude, smoothedTargetLatLng.longitude),
             GeoPoint(desiredTargetLatLng.latitude, desiredTargetLatLng.longitude)
@@ -315,14 +414,14 @@ class MapLibreCarMapEngine(
         }
 
         val map = mapLibreMap
-        val following = cameraController.isFollowing()
+        val following = isCameraFollowing()
         if (map != null && following) {
             syncLocationCameraMode(map)
             val speedMps = motionSpeedMps ?: currentSpeedMps()
             val distManeuver = currentManeuverApproach?.distanceToNextManeuverMeters
             val navigating = isNavigatingActive
 
-            val (computedZoom, computedTilt) = cameraController.computeWazeTargets(
+            val (computedZoom, computedTilt) = computeCameraTargets(
                 speedMps = speedMps,
                 distanceToNextManeuverMeters = distManeuver,
                 isNavigating = navigating
@@ -339,7 +438,7 @@ class MapLibreCarMapEngine(
 
             smoothedZoom += (desiredZoom - smoothedZoom) * zoomAlpha
             smoothedTilt += (desiredTilt - smoothedTilt) * tiltAlpha
-            val brgDelta = cameraController.shortestAngleDelta(smoothedBearing, desiredBearing)
+            val brgDelta = cameraAngleDelta(smoothedBearing, desiredBearing)
             smoothedBearing = normalizeAngle360(smoothedBearing + brgDelta * bearingAlpha)
             smoothedTargetLatLng = LatLng(
                 smoothedTargetLatLng.latitude + (desiredTargetLatLng.latitude - smoothedTargetLatLng.latitude) * posAlpha,
@@ -495,13 +594,13 @@ class MapLibreCarMapEngine(
     fun setCameraViewMode(mode: CameraViewMode) {
         if (cameraViewMode == mode) return
         cameraViewMode = mode
-        cameraController.set3DEnabled(mode == CameraViewMode.MODE_3D)
+        setCamera3DEnabled(mode == CameraViewMode.MODE_3D)
         if (mode == CameraViewMode.MODE_2D) {
             desiredTilt = 0.0
         }
         mainHandler.post {
             activeStyle?.let { style -> installOrUpdate3dBuildings(style) }
-            if (cameraController.isFollowing()) {
+            if (isCameraFollowing()) {
                 updateWazeCamera(
                     renderedLatLng = renderedLatLng,
                     rawBearing = renderedBearing,
@@ -635,7 +734,7 @@ class MapLibreCarMapEngine(
         var bestIdx = -1
 
         for (i in 0 until waypoints.lastIndex) {
-            val proj = cameraController.projectOntoSegment(
+            val proj = projectCameraSegment(
                 pointLat = point.latitude,
                 pointLng = point.longitude,
                 originLat = originLat,
@@ -668,7 +767,7 @@ class MapLibreCarMapEngine(
         var bestLng = point.longitude
 
         for (i in 0 until waypoints.lastIndex) {
-            val proj = cameraController.projectOntoSegment(
+            val proj = projectCameraSegment(
                 pointLat = point.latitude,
                 pointLng = point.longitude,
                 originLat = originLat,
@@ -704,7 +803,7 @@ class MapLibreCarMapEngine(
             }
             val incoming = bearingBetween(prev, curr)
             val outgoing = bearingBetween(curr, next)
-            val turnAngle = abs(cameraController.shortestAngleDelta(incoming, outgoing))
+            val turnAngle = abs(cameraAngleDelta(incoming, outgoing))
             if (turnAngle >= 25.0) {
                 if (arrows.none { existing -> distanceMetersBetween(existing.location, curr) < 20.0 }) {
                     arrows.add(TurnArrowPoint(location = curr, bearingDeg = outgoing))
@@ -762,7 +861,7 @@ class MapLibreCarMapEngine(
                     null
                 }
                 if (gpsHeading == null) return routeHeading
-                val diff = cameraController.shortestAngleDelta(gpsHeading, routeHeading)
+                val diff = cameraAngleDelta(gpsHeading, routeHeading)
                 if (abs(diff) < 45.0) {
                     return normalizeAngle360(gpsHeading + diff * 0.75)
                 }
@@ -793,17 +892,17 @@ class MapLibreCarMapEngine(
     }
 
     private fun syncCameraControllerState() {
-        cameraController.updateSurfaceSize(surfaceWidthPx, surfaceHeightPx)
-        cameraController.updateVisibleArea(lastVisibleArea)
-        cameraController.setNavigating(isNavigatingActive)
-        cameraController.set3DEnabled(cameraViewMode == CameraViewMode.MODE_3D)
+        updateCameraSurfaceSize(surfaceWidthPx, surfaceHeightPx)
+        updateCameraVisibleArea(lastVisibleArea)
+        setCameraNavigating(isNavigatingActive)
+        setCamera3DEnabled(cameraViewMode == CameraViewMode.MODE_3D)
     }
 
     @Suppress("DEPRECATION")
     private fun applyVisibleAreaCameraPadding(force: Boolean = false) {
         val map = mapLibreMap ?: return
         syncCameraControllerState()
-        val padding = cameraController.computePadding()
+        val padding = computeCameraPadding()
         if (!force && padding == cachedPadding) return
         cachedPadding = padding
         map.setPadding(padding.left, padding.top, padding.right, padding.bottom)
@@ -831,12 +930,12 @@ class MapLibreCarMapEngine(
         callerReason: String = "unspecified"
     ) {
         val map = mapLibreMap ?: return
-        if (!force && !cameraController.isFollowing()) return
+        if (!force && !isCameraFollowing()) return
 
         syncLocationCameraMode(map)
         syncCameraControllerState()
 
-        val (targetZoom, targetTilt) = cameraController.computeWazeTargets(
+        val (targetZoom, targetTilt) = computeCameraTargets(
             speedMps = speedMps,
             distanceToNextManeuverMeters = distanceToManeuverMeters,
             isNavigating = isNavigating
@@ -863,7 +962,7 @@ class MapLibreCarMapEngine(
                 map.moveCamera(CameraUpdateFactory.newCameraPosition(cameraPos))
             } catch (_: Exception) {
             }
-        } else if (cameraController.isFollowing()) {
+        } else if (isCameraFollowing()) {
             Log.d(
                 "RazorNavCamera",
                 "[CAMERA_TRANSITION] caller=$callerReason nav=$isNavigating zoom=$targetZoom tilt=$targetTilt brg=$normalizedBearing"
@@ -949,7 +1048,7 @@ class MapLibreCarMapEngine(
     override fun updateVisibleArea(visibleArea: Rect) {
         val previous = lastVisibleArea
         lastVisibleArea = Rect(visibleArea)
-        cameraController.updateVisibleArea(visibleArea)
+        updateCameraVisibleArea(visibleArea)
         val areaChanged = previous == null || previous != visibleArea
         mainHandler.post {
             syncTurnBannerOverlay()
@@ -957,7 +1056,7 @@ class MapLibreCarMapEngine(
             syncTripBannerOverlay()
             if (areaChanged) {
                 applyVisibleAreaCameraPadding(force = false)
-                if (cameraController.isFollowing()) {
+                if (isCameraFollowing()) {
                     updateWazeCamera(
                         renderedLatLng = renderedLatLng,
                         rawBearing = renderedBearing,
@@ -1339,7 +1438,7 @@ class MapLibreCarMapEngine(
     /** Phone side only. It makes the driving camera closer while navigating. */
     fun setPhoneCloseUpEnabled(enabled: Boolean) {
         phoneCloseUpEnabled = enabled
-        cameraController.setPhoneCloseUpEnabled(enabled)
+        phoneCameraController.setPhoneCloseUpEnabled(enabled)
         mainHandler.post {
             updateWazeCamera(
                 renderedLatLng = renderedLatLng,
@@ -1402,9 +1501,9 @@ class MapLibreCarMapEngine(
             val hits = features.mapNotNull { feature -> parsePhonePoiHit(feature, tapPoint) }
             hits.maxByOrNull { hit ->
                 (if (hit.name.isNotBlank() && hit.name != hit.category) 4 else 0) +
-                    (if (hit.location != null) 2 else 0) +
-                    (if (hit.subtitle.isNotBlank() && hit.subtitle != hit.category) 1 else 0) +
-                    hit.details.size
+                        (if (hit.location != null) 2 else 0) +
+                        (if (hit.subtitle.isNotBlank() && hit.subtitle != hit.category) 1 else 0) +
+                        hit.details.size
             }
         } catch (_: Exception) {
             null
@@ -1420,7 +1519,7 @@ class MapLibreCarMapEngine(
             if (waypoints.size < 2) return@post
             val map = mapLibreMap ?: return@post
             syncLocationCameraMode(map)
-            val bounds = cameraController.buildBounds(
+            val bounds = buildCameraBounds(
                 waypoints.map { LatLng(it.latitude, it.longitude) }
             ) ?: return@post
             val resContext = displayContextRef ?: context
@@ -1469,7 +1568,7 @@ class MapLibreCarMapEngine(
 
     /** Phone side helper: shows a north-up 2D overview until recenter runs. */
     fun snapNorthUp() {
-        cameraController.onUserGesture()
+        onCameraUserGesture()
         mainHandler.post {
             cancelMotionAnimation()
             val map = mapLibreMap ?: return@post
@@ -1512,7 +1611,7 @@ class MapLibreCarMapEngine(
                 trafficMapOverlay.setDarkMode(isDarkMode)
             }
 
-            val (initZoom, initTilt) = cameraController.computeWazeTargets(
+            val (initZoom, initTilt) = computeCameraTargets(
                 speedMps = currentSpeedMps(),
                 distanceToNextManeuverMeters = currentManeuverApproach?.distanceToNextManeuverMeters,
                 isNavigating = isNavigatingActive
@@ -1642,7 +1741,7 @@ class MapLibreCarMapEngine(
     }
 
     override fun panBy(dx: Float, dy: Float) {
-        cameraController.onUserGesture()
+        onCameraUserGesture()
         mainHandler.post {
             cancelMotionAnimation()
             val map = mapLibreMap ?: return@post
@@ -1652,7 +1751,7 @@ class MapLibreCarMapEngine(
     }
 
     override fun zoomBy(zoomDelta: Double) {
-        cameraController.onUserGesture()
+        onCameraUserGesture()
         mainHandler.post {
             cancelMotionAnimation()
             val map = mapLibreMap ?: return@post
@@ -1709,7 +1808,7 @@ class MapLibreCarMapEngine(
             }
             installOrUpdatePuck(style)
             applyVisibleAreaCameraPadding(force = true)
-            if (cameraController.isFollowing()) {
+            if (isCameraFollowing()) {
                 updateWazeCamera(
                     renderedLatLng = renderedLatLng,
                     rawBearing = renderedBearing,
@@ -1895,7 +1994,7 @@ class MapLibreCarMapEngine(
             style.addImage(TURN_ARROW_ICON_ID, arrowBitmap)
         }
 
-        val clippedWaypoints = cameraController.clipRouteBehindPuck(
+        val clippedWaypoints = clipCameraRouteBehindPuck(
             puckPos = renderedLatLng,
             waypoints = currentRouteWaypoints
         )
@@ -1944,7 +2043,7 @@ class MapLibreCarMapEngine(
     }
 
     private fun installOrUpdateRoute(style: Style) {
-        val visibleWaypoints = cameraController.clipRouteBehindPuck(
+        val visibleWaypoints = clipCameraRouteBehindPuck(
             puckPos = renderedLatLng,
             waypoints = currentRouteWaypoints
         )
@@ -2300,12 +2399,12 @@ class MapLibreCarMapEngine(
 
     override fun setRoute(waypoints: List<GeoPoint>) {
         if (waypoints.size < 2) return
-        cameraController.resumeFollowing()
+        resumeCameraFollowing()
         fullRouteWaypoints = waypoints
         currentRouteWaypoints = waypoints
         lastRouteTrimPos = null
         lastRouteTrimSegmentIdx = -1
-        cameraController.setNavigating(true)
+        setCameraNavigating(true)
 
         val routeStart = LatLng(waypoints.first().latitude, waypoints.first().longitude)
         val basePos = if (!hasInitialFix) {
@@ -2346,7 +2445,7 @@ class MapLibreCarMapEngine(
                 trafficSignalOverlay.installOrUpdate(style)
                 trafficMapOverlay.render(style)
             }
-            if (cameraController.isFollowing()) {
+            if (isCameraFollowing()) {
                 updateWazeCamera(
                     renderedLatLng = snappedStart,
                     rawBearing = resolved,
@@ -2367,8 +2466,8 @@ class MapLibreCarMapEngine(
         lastRouteTrimPos = null
         lastRouteTrimSegmentIdx = -1
         currentManeuverApproach = null
-        cameraController.setNavigating(false)
-        cameraController.resumeFollowing()
+        setCameraNavigating(false)
+        resumeCameraFollowing()
         tripBannerActive = false
         pendingTripEta = null
         pendingTripSummary = null
@@ -2413,15 +2512,15 @@ class MapLibreCarMapEngine(
 
     override fun fitBounds(points: List<GeoPoint>) {
         if (points.size < 2) return
-        cameraController.onRoutePreviewRequested()
+        onCameraRoutePreviewRequested()
         mainHandler.post {
             cancelMotionAnimation()
             val map = mapLibreMap ?: return@post
             syncLocationCameraMode(map)
-            val bounds = cameraController.buildBounds(
+            val bounds = buildCameraBounds(
                 points.map { LatLng(it.latitude, it.longitude) }
             ) ?: return@post
-            val padding = cameraController.computePadding()
+            val padding = computeCameraPadding()
             cachedPadding = padding
             val extraPad = (60 * (displayContextRef ?: context).resources.displayMetrics.density).toInt()
             map.animateCamera(
@@ -2459,7 +2558,7 @@ class MapLibreCarMapEngine(
         surfaceWidthPx = 0
         surfaceHeightPx = 0
         cachedPadding = CameraPaddingInsets(0, 0, 0, 0)
-        cameraController.updateSurfaceSize(0, 0)
+        updateCameraSurfaceSize(0, 0)
         lastRouteTrimPos = null
         lastRouteTrimSegmentIdx = -1
         routeMotionActive = false
@@ -2519,7 +2618,7 @@ class MapLibreCarMapEngine(
                 smoothedBearing = initialBearing
                 desiredBearing = initialBearing
                 syncCameraControllerState()
-                val (initZoom, initTilt) = cameraController.computeWazeTargets(
+                val (initZoom, initTilt) = computeCameraTargets(
                     speedMps = speedMps,
                     distanceToNextManeuverMeters = currentManeuverApproach?.distanceToNextManeuverMeters,
                     isNavigating = isNavigatingActive
@@ -2554,7 +2653,7 @@ class MapLibreCarMapEngine(
                 trimPassedRoutePoints(initialLatLng, force = true)
                 applyVisibleAreaCameraPadding(force = false)
                 applyPuckPose(initialLatLng, initialBearing, speedMps)
-                if (cameraController.isFollowing()) {
+                if (isCameraFollowing()) {
                     updateWazeCamera(
                         renderedLatLng = initialLatLng,
                         rawBearing = initialBearing,
@@ -2588,7 +2687,7 @@ class MapLibreCarMapEngine(
                 settleGlideAtStop(rawLatLng, nowMs)
                 pushLocationToPuck(renderedLatLng, renderedBearing, 0f)
                 syncCurrentStreetBannerOverlay()
-                if (cameraController.isFollowing()) {
+                if (isCameraFollowing()) {
                     updateWazeCamera(
                         renderedLatLng = renderedLatLng,
                         rawBearing = renderedBearing,
@@ -2660,7 +2759,7 @@ class MapLibreCarMapEngine(
     }
 
     override fun recenter() {
-        cameraController.resumeFollowing()
+        resumeCameraFollowing()
         mainHandler.post {
             applyVisibleAreaCameraPadding(force = true)
             updateWazeCamera(
@@ -2734,14 +2833,14 @@ class MapLibreCarMapEngine(
             val idLower = id.lowercase(java.util.Locale.US)
             val srcLower = (layer.sourceLayer ?: "").lowercase(java.util.Locale.US)
             val isOverlay = idLower == SAVED_PLACES_LAYER_ID ||
-                idLower == TURN_ARROW_LAYER_ID ||
-                idLower == TrafficSignalOverlay.LAYER_ID ||
-                MapBrandingOverlay.isOverlaySymbolLayer(id)
+                    idLower == TURN_ARROW_LAYER_ID ||
+                    idLower == TrafficSignalOverlay.LAYER_ID ||
+                    MapBrandingOverlay.isOverlaySymbolLayer(id)
             if (isOverlay) continue
             val isPoi = idLower.contains("poi") || srcLower.contains("poi")
             val isLabel = idLower.contains("label") ||
-                idLower.contains("place") ||
-                srcLower == "place"
+                    idLower.contains("place") ||
+                    srcLower == "place"
             if (isPoi || (!poiOnly && isLabel)) {
                 ids.add(id)
             }
