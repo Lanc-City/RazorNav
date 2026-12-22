@@ -4,7 +4,6 @@ package com.example.razornav.map
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Presentation
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -13,13 +12,12 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
 import android.location.Location
 import android.os.Handler
 import android.os.Looper
@@ -33,7 +31,6 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import androidx.car.app.SurfaceContainer
 import androidx.car.app.navigation.model.Maneuver
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.createBitmap
@@ -78,6 +75,16 @@ import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
 
+/** Phone-only POI data taken from a rendered map feature. */
+data class PhonePoiHit(
+    val name: String,
+    val category: String,
+    val subtitle: String,
+    val location: GeoPoint?,
+    val details: Map<String, String>,
+    val layerId: String
+)
+
 class MapLibreCarMapEngine(
     private val context: Context,
     styleUrl: String = DEFAULT_OSM_STYLE_URL
@@ -98,25 +105,11 @@ class MapLibreCarMapEngine(
         val bearingDeg: Double
     )
 
-    private data class MotionSegment(
-        val startLat: Double,
-        val startLng: Double,
-        val endLat: Double,
-        val endLng: Double,
-        val startBearing: Double,
-        val deltaBearing: Double,
-        val speedMps: Float,
-        val distanceToManeuverMeters: Double?,
-        val isNavigating: Boolean,
-        val startElapsedMs: Long,
-        val durationMs: Long
-    )
-
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var virtualDisplay: VirtualDisplay? = null
-    private var presentation: Presentation? = null
     private var displayContextRef: Context? = null
+    private var mapContainer: FrameLayout? = null
     private var mapView: MapView? = null
+    private var mapTouchListener: View.OnTouchListener? = null
     private var mapLibreMap: MapLibreMap? = null
     private var activeStyle: Style? = null
     private var boundLocationStyle: Style? = null
@@ -193,10 +186,10 @@ class MapLibreCarMapEngine(
     private var lastRouteTrimSegmentIdx: Int = -1
     private var hasInitialFix: Boolean = false
     private var isVehicleStationary: Boolean = true
-    private var lastLocationUpdateMs: Long = 0L
-    private var lastGpsIntervalMs: Long = 1000L
-
-    private var activeMotionSegment: MotionSegment? = null
+    private val navGlide = NavGlide()
+    private var glideActive: Boolean = false
+    private val routeGlide = RouteGlide()
+    private var routeMotionActive: Boolean = false
     private var frameLoopActive: Boolean = false
     private var lastFrameNanos: Long = 0L
     private val frameCallback = object : Choreographer.FrameCallback {
@@ -216,6 +209,17 @@ class MapLibreCarMapEngine(
     private var currentStyleUrl: String = styleUrl
     private var isDarkMode: Boolean = isDarkOrDuskStyleUrl(styleUrl)
     private var darkModeLightsEnabled: Boolean = true
+    private var buildings3DEnabled: Boolean = true
+    private var wazePuckOnCarEnabled: Boolean = false
+    private var phoneThemeEnabled: Boolean = false
+    private var phoneCloseUpEnabled: Boolean = false
+    private var phonePuckBitmapProvider: (() -> Bitmap)? = null
+    private var phoneRouteArrowBitmapProvider: (() -> Bitmap)? = null
+    private var onPhoneStreetChanged: ((String?) -> Unit)? = null
+    private var onPhonePuckAnchorChanged: ((Float, Float) -> Unit)? = null
+    private var phoneDroppedPin: GeoPoint? = null
+    private var phonePreviewWaypoints: List<GeoPoint> = emptyList()
+    private var mapOverlaysVisible: Boolean = true
     private var fullRouteWaypoints: List<GeoPoint> = emptyList()
     private var currentRouteWaypoints: List<GeoPoint> = emptyList()
     private var savedHomePlace: PlaceCandidate? = null
@@ -257,7 +261,8 @@ class MapLibreCarMapEngine(
     }
 
     private fun cancelMotionAnimation() {
-        activeMotionSegment = null
+        routeMotionActive = false
+        glideActive = false
         stopFrameLoop()
     }
 
@@ -281,26 +286,31 @@ class MapLibreCarMapEngine(
         lastFrameNanos = frameTimeNanos
 
         val nowElapsedMs = SystemClock.elapsedRealtime()
-        val segment = activeMotionSegment
+        var motionSpeedMps: Float? = null
 
-        if (segment != null) {
-            val rawFrac = if (segment.durationMs > 0L) {
-                ((nowElapsedMs - segment.startElapsedMs).toDouble() / segment.durationMs.toDouble())
-                    .coerceIn(0.0, 1.0)
-            } else {
-                1.0
+        if (routeMotionActive) {
+            val pose = routeGlide.poseAt(nowElapsedMs)
+            if (pose != null) {
+                renderedLatLng = LatLng(pose.latitude, pose.longitude)
+                renderedBearing = normalizeAngle360(pose.bearingDeg)
+                motionSpeedMps = pose.speedMps
+                pushLocationToPuck(renderedLatLng, renderedBearing, pose.speedMps)
+                syncCurrentStreetBannerOverlay()
             }
-            val nextLat = segment.startLat + (segment.endLat - segment.startLat) * rawFrac
-            val nextLng = segment.startLng + (segment.endLng - segment.startLng) * rawFrac
-            val nextBrg = normalizeAngle360(segment.startBearing + segment.deltaBearing * rawFrac)
-
-            renderedLatLng = LatLng(nextLat, nextLng)
-            renderedBearing = nextBrg
-            pushLocationToPuck(renderedLatLng, renderedBearing, segment.speedMps)
-            syncCurrentStreetBannerOverlay()
-
-            if (rawFrac >= 1.0) {
-                activeMotionSegment = null
+            if (pose == null || routeGlide.isSettled()) {
+                routeMotionActive = false
+            }
+        } else if (glideActive) {
+            val pose = navGlide.poseAt(nowElapsedMs)
+            if (pose != null) {
+                renderedLatLng = LatLng(pose.latitude, pose.longitude)
+                renderedBearing = normalizeAngle360(pose.bearingDeg)
+                motionSpeedMps = pose.speedMps
+                pushLocationToPuck(renderedLatLng, renderedBearing, pose.speedMps)
+                syncCurrentStreetBannerOverlay()
+            }
+            if (pose == null || navGlide.isSettled()) {
+                glideActive = false
             }
         }
 
@@ -308,10 +318,9 @@ class MapLibreCarMapEngine(
         val following = cameraController.isFollowing()
         if (map != null && following) {
             syncLocationCameraMode(map)
-            val speedMps = segment?.speedMps ?: currentSpeedMps()
-            val distManeuver = segment?.distanceToManeuverMeters
-                ?: currentManeuverApproach?.distanceToNextManeuverMeters
-            val navigating = segment?.isNavigating ?: isNavigatingActive
+            val speedMps = motionSpeedMps ?: currentSpeedMps()
+            val distManeuver = currentManeuverApproach?.distanceToNextManeuverMeters
+            val navigating = isNavigatingActive
 
             val (computedZoom, computedTilt) = cameraController.computeWazeTargets(
                 speedMps = speedMps,
@@ -353,7 +362,11 @@ class MapLibreCarMapEngine(
             }
         }
 
-        if (activeMotionSegment == null && (!following || hasCameraConverged())) {
+        if (phoneThemeEnabled) {
+            postPhonePuckAnchor()
+        }
+
+        if (!routeMotionActive && !glideActive && (!following || hasCameraConverged())) {
             stopFrameLoop()
         }
     }
@@ -410,7 +423,8 @@ class MapLibreCarMapEngine(
     }
 
     private fun applyResolvedStyleMode(targetMode: SettingsManager.MapStyleMode) {
-        val nextUrl = styleUrlForMode(targetMode)
+        val resolvedMode = targetMode
+        val nextUrl = styleUrlForMode(resolvedMode)
         val nextIsDarkOrDusk = isDarkOrDuskStyleUrl(nextUrl)
         val styleChanged = currentStyleUrl != nextUrl
 
@@ -486,12 +500,7 @@ class MapLibreCarMapEngine(
             desiredTilt = 0.0
         }
         mainHandler.post {
-            activeStyle?.getLayerAs<FillExtrusionLayer>(BUILDINGS_3D_LAYER_ID)?.setProperties(
-                PropertyFactory.fillExtrusionOpacity(0.0f)
-            )
-            activeStyle?.getLayerAs<FillExtrusionLayer>(JSON_3D_BUILDINGS_LAYER_ID)?.setProperties(
-                PropertyFactory.fillExtrusionOpacity(0.0f)
-            )
+            activeStyle?.let { style -> installOrUpdate3dBuildings(style) }
             if (cameraController.isFollowing()) {
                 updateWazeCamera(
                     renderedLatLng = renderedLatLng,
@@ -863,43 +872,6 @@ class MapLibreCarMapEngine(
         }
     }
 
-    private fun animateMotionAndCameraTo(
-        targetLatLng: LatLng,
-        targetBearing: Double,
-        speedMps: Float,
-        distanceToManeuverMeters: Double?,
-        isNavigating: Boolean,
-        durationMs: Long
-    ) {
-        val startLat = renderedLatLng.latitude
-        val startLng = renderedLatLng.longitude
-        val endLat = targetLatLng.latitude
-        val endLng = targetLatLng.longitude
-        val startBrg = normalizeAngle360(renderedBearing)
-        val deltaBrg = cameraController.shortestAngleDelta(startBrg, normalizeAngle360(targetBearing))
-        val clampedDuration = durationMs.coerceIn(250L, 1100L)
-
-        Log.d(
-            "RazorNavCamera",
-            "[ANIMATION_START] duration=$clampedDuration ms target=$targetLatLng brg=$targetBearing"
-        )
-
-        activeMotionSegment = MotionSegment(
-            startLat = startLat,
-            startLng = startLng,
-            endLat = endLat,
-            endLng = endLng,
-            startBearing = startBrg,
-            deltaBearing = deltaBrg,
-            speedMps = speedMps,
-            distanceToManeuverMeters = distanceToManeuverMeters,
-            isNavigating = isNavigating,
-            startElapsedMs = SystemClock.elapsedRealtime(),
-            durationMs = clampedDuration
-        )
-        startFrameLoop()
-    }
-
     private fun formatWazeTurnHeadline(rawInstruction: String?): String? {
         val text = rawInstruction?.trim().orEmpty()
         if (text.isBlank()) return null
@@ -1035,10 +1007,13 @@ class MapLibreCarMapEngine(
     }
 
     private fun syncCurrentStreetBannerOverlay() {
+        if (phoneThemeEnabled) {
+            onPhoneStreetChanged?.invoke(currentStreetName ?: lastNonBlankStreetName)
+        }
         val overlay = currentStreetBannerOverlay ?: return
         val screenPt = mapLibreMap?.projection?.toScreenLocation(renderedLatLng)
         val fallbackX = surfaceWidthPx * 0.5f
-        val fallbackY = surfaceHeightPx * 0.70f
+        val fallbackY = surfaceHeightPx * 0.75f
         overlay.updateMetrics(surfaceWidthPx, surfaceHeightPx, lastVisibleArea)
         overlay.updatePuckScreenPosition(
             screenPt?.x ?: fallbackX,
@@ -1105,17 +1080,17 @@ class MapLibreCarMapEngine(
     }
 
     private fun buildSpeedCluster(displayContext: Context): LinearLayout {
-        val circleDiameter = dp(56)
+        val circleDiameter = if (phoneThemeEnabled) dp(50) else dp(56)
         val pillBg = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor("#121417".toColorInt())
-            setStroke(dp(2), "#2E3440".toColorInt())
+            setColor((if (phoneThemeEnabled) "#121212" else "#121417").toColorInt())
+            setStroke(dp(2), (if (phoneThemeEnabled) "#3B82F6" else "#2E3440").toColorInt())
         }
         speedPillBackground = pillBg
 
         val speedNumber = TextView(displayContext).apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (phoneThemeEnabled) 21f else 24f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             gravity = Gravity.CENTER
             maxLines = 1
@@ -1124,8 +1099,8 @@ class MapLibreCarMapEngine(
 
         val mphLabel = TextView(displayContext).apply {
             text = displayContext.getString(R.string.hud_mph)
-            setTextColor("#B0B8C4".toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextColor((if (phoneThemeEnabled) "#60A5FA" else "#B0B8C4").toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (phoneThemeEnabled) 9f else 9.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             maxLines = 1
@@ -1151,13 +1126,13 @@ class MapLibreCarMapEngine(
 
         val signBg = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(Color.WHITE)
-            setStroke(dp(2), "#121417".toColorInt())
+            setColor(if (phoneThemeEnabled) "#121212".toColorInt() else Color.WHITE)
+            setStroke(dp(2), (if (phoneThemeEnabled) "#3B82F6" else "#121417").toColorInt())
         }
 
         val signHeader = TextView(displayContext).apply {
             text = displayContext.getString(R.string.hud_speed_limit_label)
-            setTextColor("#121417".toColorInt())
+            setTextColor((if (phoneThemeEnabled) "#60A5FA" else "#121417").toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
@@ -1167,8 +1142,8 @@ class MapLibreCarMapEngine(
         }
 
         val signLimitNumber = TextView(displayContext).apply {
-            setTextColor("#121417".toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTextColor(if (phoneThemeEnabled) Color.WHITE else "#121417".toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (phoneThemeEnabled) 18f else 20f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             maxLines = 1
@@ -1262,6 +1237,8 @@ class MapLibreCarMapEngine(
         }
         speedTextView.text = resContext.getString(R.string.hud_speed_value, displaySpeed)
 
+        val normalFill = if (phoneThemeEnabled) "#121212" else "#121417"
+        val normalStroke = if (phoneThemeEnabled) "#3B82F6" else "#2E3440"
         val limitMph = resolveStabilizedSpeedLimit(pendingSpeedLimitMph)
         if (limitMph != null && limitMph > 0.0) {
             val displayLimit = limitMph.roundToInt()
@@ -1273,14 +1250,14 @@ class MapLibreCarMapEngine(
                 pillBg?.setStroke(dp(2), "#EF4444".toColorInt())
                 speedTextView.setTextColor("#FEF2F2".toColorInt())
             } else {
-                pillBg?.setColor("#121417".toColorInt())
-                pillBg?.setStroke(dp(2), "#2E3440".toColorInt())
+                pillBg?.setColor(normalFill.toColorInt())
+                pillBg?.setStroke(dp(2), normalStroke.toColorInt())
                 speedTextView.setTextColor(Color.WHITE)
             }
         } else {
             limitSign.isVisible = false
-            pillBg?.setColor("#121417".toColorInt())
-            pillBg?.setStroke(dp(2), "#2E3440".toColorInt())
+            pillBg?.setColor(normalFill.toColorInt())
+            pillBg?.setStroke(dp(2), normalStroke.toColorInt())
             speedTextView.setTextColor(Color.WHITE)
         }
         applySpeedClusterPlacement()
@@ -1303,19 +1280,226 @@ class MapLibreCarMapEngine(
         }
     }
 
-    override fun attachSurface(surfaceContainer: SurfaceContainer) {
-        val surface = surfaceContainer.surface ?: return
-        val width = surfaceContainer.width
-        val height = surfaceContainer.height
-        val densityDpi = if (surfaceContainer.dpi > 0) {
-            surfaceContainer.dpi
-        } else {
-            context.resources.displayMetrics.densityDpi
+    fun setMapTouchListener(listener: View.OnTouchListener?) {
+        mapTouchListener = listener
+        mainHandler.post {
+            mapView?.setOnTouchListener(listener)
         }
+    }
+
+    /**
+     * Phone side only. It turns on the blue phone theme for the map overlays
+     * and phone-only markers. The map style itself follows the shared map
+     * style settings, so Day, Dusk, Night and Automatic all work on the phone.
+     * Android Auto leaves this off.
+     */
+    fun setPhoneThemeEnabled(enabled: Boolean) {
+        phoneThemeEnabled = enabled
+    }
+
+    /**
+     * Phone side only. The phone screen draws its own turn-by-turn HUD and
+     * controls, so it hides the Android Auto map overlays. Android Auto leaves
+     * this on.
+     */
+    fun setPhoneMapOverlaysVisible(visible: Boolean) {
+        mapOverlaysVisible = visible
+    }
+
+    /** Phone side only. Supplies the 3D puck bitmap used on the phone map. */
+    fun setPhonePuckBitmapProvider(provider: (() -> Bitmap)?) {
+        phonePuckBitmapProvider = provider
+        mainHandler.post {
+            activeStyle?.let { style -> installOrUpdatePuck(style) }
+        }
+    }
+
+    /** Phone side only. Supplies the big white route turn arrow bitmap. */
+    fun setPhoneRouteArrowBitmapProvider(provider: (() -> Bitmap)?) {
+        phoneRouteArrowBitmapProvider = provider
+        mainHandler.post {
+            activeStyle?.let { style -> installOrUpdateTurnArrows(style) }
+        }
+    }
+
+    /** Phone side only. Sends the current street name to the phone banner. */
+    fun setPhoneStreetListener(listener: ((String?) -> Unit)?) {
+        onPhoneStreetChanged = listener
+        if (phoneThemeEnabled) {
+            listener?.invoke(currentStreetName ?: lastNonBlankStreetName)
+        }
+    }
+
+    /** Phone side only. Sends the puck screen point so the banner sits below it. */
+    fun setPhonePuckAnchorListener(listener: ((Float, Float) -> Unit)?) {
+        onPhonePuckAnchorChanged = listener
+        postPhonePuckAnchor()
+    }
+
+    /** Phone side only. It makes the driving camera closer while navigating. */
+    fun setPhoneCloseUpEnabled(enabled: Boolean) {
+        phoneCloseUpEnabled = enabled
+        cameraController.setPhoneCloseUpEnabled(enabled)
+        mainHandler.post {
+            updateWazeCamera(
+                renderedLatLng = renderedLatLng,
+                rawBearing = renderedBearing,
+                speedMps = currentSpeedMps(),
+                distanceToManeuverMeters = currentManeuverApproach?.distanceToNextManeuverMeters,
+                isNavigating = isNavigatingActive,
+                force = true,
+                snapImmediate = false,
+                callerReason = "phoneCloseUp"
+            )
+        }
+    }
+
+    /** Phone side only. Shows one dropped pin on top of the map style. */
+    fun showPhoneDroppedPin(point: GeoPoint) {
+        phoneDroppedPin = point
+        mainHandler.post {
+            activeStyle?.let { style -> installOrUpdatePhoneDroppedPin(style) }
+        }
+    }
+
+    /** Phone side only. Removes the dropped pin from the map style. */
+    fun clearPhoneDroppedPin() {
+        phoneDroppedPin = null
+        mainHandler.post {
+            activeStyle?.let { style -> installOrUpdatePhoneDroppedPin(style) }
+        }
+    }
+
+    /**
+     * Phone side only. Finds the best POI or symbol feature near a tapped
+     * point. It converts the tap to screen pixels, queries the style's real
+     * POI and label layers with a small touch rect, and returns the feature
+     * name, category, address fields and tile metadata.
+     */
+    fun queryPhonePoi(tapPoint: GeoPoint, touchRadiusPx: Float): PhonePoiHit? {
+        val map = mapLibreMap ?: return null
+        val style = activeStyle ?: return null
+        return try {
+            val screen = map.projection.toScreenLocation(
+                LatLng(tapPoint.latitude, tapPoint.longitude)
+            )
+            val radius = touchRadiusPx.coerceAtLeast(12f)
+            val rect = RectF(
+                screen.x - radius,
+                screen.y - radius,
+                screen.x + radius,
+                screen.y + radius
+            )
+            val poiLayers = collectPhonePoiLayerIds(style, poiOnly = true)
+            val symbolLayers = collectPhonePoiLayerIds(style, poiOnly = false)
+            val features = LinkedHashSet<Feature>()
+            if (poiLayers.isNotEmpty()) {
+                features.addAll(map.queryRenderedFeatures(rect, *poiLayers.toTypedArray()))
+            }
+            if (features.isEmpty() && symbolLayers.isNotEmpty()) {
+                features.addAll(map.queryRenderedFeatures(rect, *symbolLayers.toTypedArray()))
+            }
+            val hits = features.mapNotNull { feature -> parsePhonePoiHit(feature, tapPoint) }
+            hits.maxByOrNull { hit ->
+                (if (hit.name.isNotBlank() && hit.name != hit.category) 4 else 0) +
+                    (if (hit.location != null) 2 else 0) +
+                    (if (hit.subtitle.isNotBlank() && hit.subtitle != hit.category) 1 else 0) +
+                    hit.details.size
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Phone side only. Draws a route preview line and destination on the map. */
+    fun showPhoneRoutePreview(waypoints: List<GeoPoint>) {
+        phonePreviewWaypoints = waypoints
+        mainHandler.post {
+            cancelMotionAnimation()
+            activeStyle?.let { style -> installOrUpdatePhonePreviewRoute(style) }
+            if (waypoints.size < 2) return@post
+            val map = mapLibreMap ?: return@post
+            syncLocationCameraMode(map)
+            val bounds = cameraController.buildBounds(
+                waypoints.map { LatLng(it.latitude, it.longitude) }
+            ) ?: return@post
+            val resContext = displayContextRef ?: context
+            val density = resContext.resources.displayMetrics.density
+            val width = mapView?.width ?: surfaceWidthPx
+            val height = mapView?.height ?: surfaceHeightPx
+            if (width <= 0 || height <= 0) return@post
+            val sidePad = (36f * density).toInt()
+            val topPad = (86f * density).toInt()
+            val bottomPad = (height * 0.50f).toInt()
+            val safeTop = topPad.coerceIn(0, (height * 0.30f).toInt())
+            val safeBottom = bottomPad.coerceIn(0, (height * 0.62f).toInt())
+            val safeSide = sidePad.coerceIn(0, (width * 0.15f).toInt())
+            map.animateCamera(
+                CameraUpdateFactory.newLatLngBounds(
+                    bounds,
+                    safeSide,
+                    safeTop,
+                    safeSide,
+                    safeBottom
+                ),
+                450
+            )
+        }
+    }
+
+    /** Phone side only. Removes the route preview line and destination. */
+    fun clearPhoneRoutePreview(resetCamera: Boolean = false) {
+        phonePreviewWaypoints = emptyList()
+        mainHandler.post {
+            activeStyle?.let { style -> installOrUpdatePhonePreviewRoute(style) }
+            if (resetCamera) recenter()
+        }
+    }
+
+    /** Phone side helper: maps a screen touch point to a map location. */
+    fun screenToGeoPoint(x: Float, y: Float): GeoPoint? {
+        val map = mapLibreMap ?: return null
+        return try {
+            val latLng = map.projection.fromScreenLocation(PointF(x, y))
+            GeoPoint(latLng.latitude, latLng.longitude)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Phone side helper: shows a north-up 2D overview until recenter runs. */
+    fun snapNorthUp() {
+        cameraController.onUserGesture()
+        mainHandler.post {
+            cancelMotionAnimation()
+            val map = mapLibreMap ?: return@post
+            syncLocationCameraMode(map)
+            val pos = map.cameraPosition
+            map.animateCamera(
+                CameraUpdateFactory.newCameraPosition(
+                    CameraPosition.Builder()
+                        .target(pos.target)
+                        .zoom(pos.zoom)
+                        .tilt(0.0)
+                        .bearing(0.0)
+                        .build()
+                ),
+                350
+            )
+        }
+    }
+
+    override fun attachMapView(
+        container: FrameLayout,
+        displayContext: Context,
+        width: Int,
+        height: Int
+    ) {
         if (width <= 0 || height <= 0) return
 
         mainHandler.post {
-            detachSurfaceInternal()
+            detachMapViewInternal()
+            displayContextRef = displayContext
             surfaceWidthPx = width
             surfaceHeightPx = height
             syncCameraControllerState()
@@ -1327,23 +1511,6 @@ class MapLibreCarMapEngine(
                 isDarkMode = isDarkOrDuskStyleUrl(currentStyleUrl)
                 trafficMapOverlay.setDarkMode(isDarkMode)
             }
-
-            val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-            val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-            val vd = displayManager.createVirtualDisplay(
-                "RazorNavCarDisplay",
-                width,
-                height,
-                densityDpi,
-                surface,
-                flags
-            )
-            virtualDisplay = vd
-
-            val displayContext = context.createDisplayContext(vd.display)
-            displayContextRef = displayContext
-            val pres = Presentation(displayContext, vd.display)
-            presentation = pres
 
             val (initZoom, initTilt) = cameraController.computeWazeTargets(
                 speedMps = currentSpeedMps(),
@@ -1376,6 +1543,7 @@ class MapLibreCarMapEngine(
 
             val mv = MapView(displayContext, options)
             mapView = mv
+            mapTouchListener?.let { mv.setOnTouchListener(it) }
 
             val weatherView = WeatherEffectView(displayContext).also {
                 it.setDarkMode(isDarkMode)
@@ -1383,31 +1551,35 @@ class MapLibreCarMapEngine(
                 weatherEffectView = it
             }
 
-            val overlay = TurnBannerOverlay(displayContext).also { turnBannerOverlay = it }
-            val turnBanner = overlay.createView()
-            val speedCluster = buildSpeedCluster(displayContext)
-            val tripOverlay = TripBannerOverlay(displayContext).also {
-                it.setOnCancelListener(onCancelRouteClick)
-                it.setOnSecondaryActionListener(onSecondaryTripActionClick)
-                tripBannerOverlay = it
-            }
-            val tripBanner = tripOverlay.createView()
-            val streetOverlay = CurrentStreetBannerOverlay(displayContext).also {
-                currentStreetBannerOverlay = it
-            }
-            val streetBanner = streetOverlay.createView()
-
-            val container = FrameLayout(displayContext).apply {
-                clipChildren = false
-                clipToPadding = false
-                addView(
-                    mv,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT
-                    )
+            container.removeAllViews()
+            container.clipChildren = false
+            container.clipToPadding = false
+            mapContainer = container
+            container.addView(
+                mv,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
                 )
-                addView(
+            )
+
+            var speedCluster: LinearLayout? = null
+            if (mapOverlaysVisible) {
+                val overlay = TurnBannerOverlay(displayContext, phoneThemeEnabled).also { turnBannerOverlay = it }
+                val turnBanner = overlay.createView()
+                speedCluster = buildSpeedCluster(displayContext)
+                val tripOverlay = TripBannerOverlay(displayContext, phoneThemeEnabled).also {
+                    it.setOnCancelListener(onCancelRouteClick)
+                    it.setOnSecondaryActionListener(onSecondaryTripActionClick)
+                    tripBannerOverlay = it
+                }
+                val tripBanner = tripOverlay.createView()
+                val streetOverlay = CurrentStreetBannerOverlay(displayContext, phoneThemeEnabled).also {
+                    currentStreetBannerOverlay = it
+                }
+                val streetBanner = streetOverlay.createView()
+
+                container.addView(
                     turnBanner,
                     FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -1415,7 +1587,7 @@ class MapLibreCarMapEngine(
                         Gravity.TOP or Gravity.START
                     )
                 )
-                addView(
+                container.addView(
                     tripBanner,
                     FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -1423,7 +1595,7 @@ class MapLibreCarMapEngine(
                         Gravity.TOP or Gravity.START
                     )
                 )
-                addView(
+                container.addView(
                     streetBanner,
                     FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -1431,28 +1603,23 @@ class MapLibreCarMapEngine(
                         Gravity.TOP or Gravity.START
                     )
                 )
-                addView(
-                    weatherView,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT
-                    )
+            }
+            container.addView(
+                weatherView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
                 )
-                addView(
-                    speedCluster,
+            )
+            speedCluster?.let { cluster ->
+                container.addView(
+                    cluster,
                     FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.WRAP_CONTENT,
                         FrameLayout.LayoutParams.WRAP_CONTENT,
                         Gravity.TOP or Gravity.START
                     )
                 )
-            }
-            pres.setContentView(container)
-            try {
-                pres.show()
-            } catch (_: Exception) {
-                detachSurfaceInternal()
-                return@post
             }
             syncTurnBannerOverlay()
             applySpeedClusterPlacement()
@@ -1467,6 +1634,7 @@ class MapLibreCarMapEngine(
                 if (mapView !== mv) return@getMapAsync
                 mapLibreMap = map
                 configureMapUiControls(map)
+                map.addOnCameraIdleListener { postPhonePuckAnchor() }
                 applyVisibleAreaCameraPadding(force = true)
                 loadStyle(map, currentStyleUrl)
             }
@@ -1535,6 +1703,10 @@ class MapLibreCarMapEngine(
             trafficMapOverlay.setDarkMode(isDarkMode)
             trafficMapOverlay.render(style)
             installOrUpdateSavedMarkers(style)
+            if (phoneThemeEnabled) {
+                installOrUpdatePhonePreviewRoute(style)
+                installOrUpdatePhoneDroppedPin(style)
+            }
             installOrUpdatePuck(style)
             applyVisibleAreaCameraPadding(force = true)
             if (cameraController.isFollowing()) {
@@ -1567,12 +1739,20 @@ class MapLibreCarMapEngine(
     }
 
     private fun installOrUpdate3dBuildings(style: Style) {
-        style.getLayerAs<FillExtrusionLayer>(JSON_3D_BUILDINGS_LAYER_ID)?.setProperties(
-            PropertyFactory.fillExtrusionOpacity(0.0f)
-        )
+        val opacity = if (buildings3DEnabled && cameraViewMode == CameraViewMode.MODE_3D) {
+            BUILDINGS_3D_OPACITY
+        } else {
+            0.0f
+        }
+        val jsonLayer = style.getLayerAs<FillExtrusionLayer>(JSON_3D_BUILDINGS_LAYER_ID)
+        if (jsonLayer != null) {
+            jsonLayer.setProperties(PropertyFactory.fillExtrusionOpacity(opacity))
+            style.getLayer(BUILDINGS_3D_LAYER_ID)?.let { style.removeLayer(it) }
+            return
+        }
         val existing = style.getLayerAs<FillExtrusionLayer>(BUILDINGS_3D_LAYER_ID)
         if (existing != null) {
-            existing.setProperties(PropertyFactory.fillExtrusionOpacity(0.0f))
+            existing.setProperties(PropertyFactory.fillExtrusionOpacity(opacity))
             return
         }
         val sourceId = resolveVectorSourceId(style) ?: return
@@ -1602,7 +1782,7 @@ class MapLibreCarMapEngine(
                         Expression.literal(0.0)
                     )
                 ),
-                PropertyFactory.fillExtrusionOpacity(0.0f)
+                PropertyFactory.fillExtrusionOpacity(opacity)
             )
         }
         val beforeLabel = findFirstLabelLayerId(style)
@@ -1705,8 +1885,14 @@ class MapLibreCarMapEngine(
     }
 
     private fun installOrUpdateTurnArrows(style: Style) {
-        if (style.getImage(TURN_ARROW_ICON_ID) == null) {
-            style.addImage(TURN_ARROW_ICON_ID, createTurnArrowMarkerBitmap())
+        val arrowBitmap = if (phoneThemeEnabled) {
+            phoneRouteArrowBitmapProvider?.invoke() ?: createTurnArrowMarkerBitmap()
+        } else {
+            createTurnArrowMarkerBitmap()
+        }
+        if (style.getImage(TURN_ARROW_ICON_ID) == null || phoneThemeEnabled) {
+            style.removeImage(TURN_ARROW_ICON_ID)
+            style.addImage(TURN_ARROW_ICON_ID, arrowBitmap)
         }
 
         val clippedWaypoints = cameraController.clipRouteBehindPuck(
@@ -1730,16 +1916,23 @@ class MapLibreCarMapEngine(
             style.addSource(GeoJsonSource(TURN_ARROW_SOURCE_ID, collection))
         }
 
-        if (style.getLayerAs<SymbolLayer>(TURN_ARROW_LAYER_ID) == null) {
+        val arrowIconSize = if (phoneThemeEnabled) 1.95f else 1.15f
+        val existingArrowLayer = style.getLayerAs<SymbolLayer>(TURN_ARROW_LAYER_ID)
+        if (existingArrowLayer == null) {
             val layer = SymbolLayer(TURN_ARROW_LAYER_ID, TURN_ARROW_SOURCE_ID).withProperties(
                 PropertyFactory.iconImage(TURN_ARROW_ICON_ID),
                 PropertyFactory.iconRotate(Expression.get(ARROW_BEARING_PROP)),
                 PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
-                PropertyFactory.iconSize(1.15f),
+                PropertyFactory.iconSize(arrowIconSize),
                 PropertyFactory.iconAllowOverlap(true),
                 PropertyFactory.iconIgnorePlacement(true)
             )
             style.addLayer(layer)
+        } else if (phoneThemeEnabled) {
+            existingArrowLayer.setProperties(
+                PropertyFactory.iconImage(TURN_ARROW_ICON_ID),
+                PropertyFactory.iconSize(arrowIconSize)
+            )
         }
     }
 
@@ -1780,13 +1973,26 @@ class MapLibreCarMapEngine(
         } else {
             Color.argb(255, 41, 121, 255)
         }
-        val casingWidth = if (isDarkOrDusk) 19f else 16f
-        val routeWidth = if (isDarkOrDusk) 13f else 11f
+        val casingWidth: Float
+        val routeWidth: Float
+        val finalRouteColor: Int
+        val finalCasingColor: Int
+        if (phoneThemeEnabled) {
+            finalRouteColor = Color.argb(255, 34, 211, 238)
+            finalCasingColor = Color.argb(255, 11, 74, 94)
+            casingWidth = 26f
+            routeWidth = 18f
+        } else {
+            finalRouteColor = routeColorInt
+            finalCasingColor = casingColorInt
+            casingWidth = if (isDarkOrDusk) 19f else 16f
+            routeWidth = if (isDarkOrDusk) 13f else 11f
+        }
 
         val existingCasing = style.getLayerAs<LineLayer>(ROUTE_CASING_LAYER_ID)
         if (existingCasing != null) {
             existingCasing.setProperties(
-                PropertyFactory.lineColor(casingColorInt),
+                PropertyFactory.lineColor(finalCasingColor),
                 PropertyFactory.lineWidth(casingWidth),
                 PropertyFactory.lineOpacity(1.0f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -1794,7 +2000,7 @@ class MapLibreCarMapEngine(
             )
         } else {
             val casingLayer = LineLayer(ROUTE_CASING_LAYER_ID, ROUTE_SOURCE_ID).withProperties(
-                PropertyFactory.lineColor(casingColorInt),
+                PropertyFactory.lineColor(finalCasingColor),
                 PropertyFactory.lineWidth(casingWidth),
                 PropertyFactory.lineOpacity(1.0f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -1806,7 +2012,7 @@ class MapLibreCarMapEngine(
         val existingRoute = style.getLayerAs<LineLayer>(ROUTE_LAYER_ID)
         if (existingRoute != null) {
             existingRoute.setProperties(
-                PropertyFactory.lineColor(routeColorInt),
+                PropertyFactory.lineColor(finalRouteColor),
                 PropertyFactory.lineWidth(routeWidth),
                 PropertyFactory.lineOpacity(1.0f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -1814,7 +2020,7 @@ class MapLibreCarMapEngine(
             )
         } else {
             val layer = LineLayer(ROUTE_LAYER_ID, ROUTE_SOURCE_ID).withProperties(
-                PropertyFactory.lineColor(routeColorInt),
+                PropertyFactory.lineColor(finalRouteColor),
                 PropertyFactory.lineWidth(routeWidth),
                 PropertyFactory.lineOpacity(1.0f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -1955,8 +2161,15 @@ class MapLibreCarMapEngine(
         val resContext = displayContextRef ?: context
 
         style.removeImage(PUCK_IMAGE_ID)
-        val puckBitmap = createNavigationPuckBitmap()
+        val puckBitmap = when {
+            phoneThemeEnabled -> phonePuckBitmapProvider?.invoke()
+                ?: WazePuckRenderer.createPuckBitmap()
+            wazePuckOnCarEnabled -> WazePuckRenderer.createPuckBitmap()
+            else -> createNavigationPuckBitmap()
+        }
         style.addImage(PUCK_IMAGE_ID, puckBitmap)
+        val maxIconScale = if (phoneThemeEnabled) PHONE_PUCK_MAX_SCALE else CAR_PUCK_MAX_SCALE
+        val minIconScale = if (phoneThemeEnabled) PHONE_PUCK_MIN_SCALE else CAR_PUCK_MIN_SCALE
 
         val options = LocationComponentOptions.builder(resContext)
             .pulseEnabled(false)
@@ -1967,8 +2180,8 @@ class MapLibreCarMapEngine(
             .accuracyAnimationEnabled(false)
             .trackingAnimationDurationMultiplier(0.55f)
             .elevation(8f)
-            .maxZoomIconScale(0.76f)
-            .minZoomIconScale(0.62f)
+            .maxZoomIconScale(maxIconScale)
+            .minZoomIconScale(minIconScale)
             .build()
 
         val locationComponent = map.locationComponent
@@ -2020,6 +2233,48 @@ class MapLibreCarMapEngine(
         }
     }
 
+    private fun settleGlideAtStop(targetLatLng: LatLng, nowMs: Long) {
+        if (fullRouteWaypoints.size >= 2) {
+            glideActive = false
+            val needsMotion = routeGlide.settleAt(
+                targetLatLng.latitude,
+                targetLatLng.longitude,
+                nowMs
+            )
+            val pose = routeGlide.poseAt(nowMs)
+            if (pose != null) {
+                renderedLatLng = LatLng(pose.latitude, pose.longitude)
+                renderedBearing = normalizeAngle360(pose.bearingDeg)
+            }
+            routeMotionActive = needsMotion
+            if (needsMotion) {
+                startFrameLoop()
+            }
+            return
+        }
+        routeMotionActive = false
+        val movedMeters = distanceMetersBetween(
+            GeoPoint(renderedLatLng.latitude, renderedLatLng.longitude),
+            GeoPoint(targetLatLng.latitude, targetLatLng.longitude)
+        )
+        navGlide.reset(renderedBearing)
+        if (movedMeters > STOP_SETTLE_MIN_METERS) {
+            val delayMs = navGlide.delayMs()
+            navGlide.addFix(
+                renderedLatLng.latitude,
+                renderedLatLng.longitude,
+                nowMs - delayMs
+            )
+            navGlide.addFix(targetLatLng.latitude, targetLatLng.longitude, nowMs)
+            glideActive = true
+            startFrameLoop()
+        } else {
+            navGlide.addFix(targetLatLng.latitude, targetLatLng.longitude, nowMs)
+            glideActive = false
+            renderedLatLng = targetLatLng
+        }
+    }
+
     private fun applyPuckPose(
         latLng: LatLng,
         bearingDeg: Double,
@@ -2029,6 +2284,18 @@ class MapLibreCarMapEngine(
         renderedBearing = normalizeAngle360(bearingDeg)
         pushLocationToPuck(renderedLatLng, renderedBearing, speedMps)
         syncCurrentStreetBannerOverlay()
+        postPhonePuckAnchor()
+    }
+
+    private fun postPhonePuckAnchor() {
+        if (!phoneThemeEnabled) return
+        val listener = onPhonePuckAnchorChanged ?: return
+        val map = mapLibreMap ?: return
+        try {
+            val point = map.projection.toScreenLocation(renderedLatLng)
+            listener(point.x, point.y)
+        } catch (_: Exception) {
+        }
     }
 
     override fun setRoute(waypoints: List<GeoPoint>) {
@@ -2059,7 +2326,16 @@ class MapLibreCarMapEngine(
         currentLatLng = snappedStart
         currentBearing = resolved
         mainHandler.post {
-            activeMotionSegment = null
+            routeMotionActive = false
+            glideActive = false
+            navGlide.reset(resolved)
+            routeGlide.setRoute(waypoints)
+            routeGlide.seed(
+                snappedStart.latitude,
+                snappedStart.longitude,
+                SystemClock.elapsedRealtime(),
+                resolved
+            )
             syncCurrentStreetBannerOverlay()
             applyVisibleAreaCameraPadding(force = true)
             trimPassedRoutePoints(snappedStart, force = true)
@@ -2103,7 +2379,15 @@ class MapLibreCarMapEngine(
         pendingTurnSecondary = null
         pendingManeuverType = Maneuver.TYPE_STRAIGHT
         mainHandler.post {
-            activeMotionSegment = null
+            routeMotionActive = false
+            glideActive = false
+            routeGlide.reset()
+            navGlide.reset(renderedBearing)
+            navGlide.addFix(
+                renderedLatLng.latitude,
+                renderedLatLng.longitude,
+                SystemClock.elapsedRealtime()
+            )
             syncTripBannerOverlay()
             syncTurnBannerOverlay()
             syncCurrentStreetBannerOverlay()
@@ -2153,13 +2437,13 @@ class MapLibreCarMapEngine(
         }
     }
 
-    override fun detachSurface() {
+    override fun detachMapView() {
         mainHandler.post {
-            detachSurfaceInternal()
+            detachMapViewInternal()
         }
     }
 
-    private fun detachSurfaceInternal() {
+    private fun detachMapViewInternal() {
         mainHandler.removeCallbacks(clearStreetRunnable)
         cancelMotionAnimation()
         styleGeneration++
@@ -2178,6 +2462,9 @@ class MapLibreCarMapEngine(
         cameraController.updateSurfaceSize(0, 0)
         lastRouteTrimPos = null
         lastRouteTrimSegmentIdx = -1
+        routeMotionActive = false
+        routeGlide.reset()
+        navGlide.reset()
         weatherEffectView = null
         turnBannerOverlay?.clear()
         turnBannerOverlay = null
@@ -2200,18 +2487,8 @@ class MapLibreCarMapEngine(
             }
         }
         mapView = null
-
-        try {
-            presentation?.dismiss()
-        } catch (_: Exception) {
-        }
-        presentation = null
-
-        try {
-            virtualDisplay?.release()
-        } catch (_: Exception) {
-        }
-        virtualDisplay = null
+        mapContainer?.removeAllViews()
+        mapContainer = null
     }
 
     override fun updateLocation(latitude: Double, longitude: Double, bearing: Float?) {
@@ -2226,7 +2503,6 @@ class MapLibreCarMapEngine(
             if (!hasInitialFix) {
                 hasInitialFix = true
                 isVehicleStationary = true
-                lastLocationUpdateMs = nowMs
                 val initialLatLng = if (fullRouteWaypoints.size >= 2) {
                     snapToRouteIfNear(rawLatLng, fullRouteWaypoints, maxSnapMeters = 35.0)
                 } else {
@@ -2242,6 +2518,7 @@ class MapLibreCarMapEngine(
                 )
                 smoothedBearing = initialBearing
                 desiredBearing = initialBearing
+                syncCameraControllerState()
                 val (initZoom, initTilt) = cameraController.computeWazeTargets(
                     speedMps = speedMps,
                     distanceToNextManeuverMeters = currentManeuverApproach?.distanceToNextManeuverMeters,
@@ -2253,6 +2530,21 @@ class MapLibreCarMapEngine(
                 desiredTilt = initTilt
                 smoothedTargetLatLng = initialLatLng
                 desiredTargetLatLng = initialLatLng
+
+                glideActive = false
+                navGlide.reset(initialBearing)
+                navGlide.addFix(initialLatLng.latitude, initialLatLng.longitude, nowMs)
+                routeMotionActive = false
+                if (fullRouteWaypoints.size >= 2) {
+                    routeGlide.seed(
+                        initialLatLng.latitude,
+                        initialLatLng.longitude,
+                        nowMs,
+                        initialBearing
+                    )
+                } else {
+                    routeGlide.reset()
+                }
 
                 currentLatLng = initialLatLng
                 currentBearing = initialBearing
@@ -2278,12 +2570,6 @@ class MapLibreCarMapEngine(
                 return@post
             }
 
-            val deltaMs = if (lastLocationUpdateMs > 0L) (nowMs - lastLocationUpdateMs) else 1000L
-            if (deltaMs in 200L..2000L) {
-                lastGpsIntervalMs = deltaMs
-            }
-            lastLocationUpdateMs = nowMs
-
             val startLatLng = renderedLatLng
             val startBearing = renderedBearing
 
@@ -2299,7 +2585,7 @@ class MapLibreCarMapEngine(
 
             if (stationaryNow) {
                 currentLatLng = rawLatLng
-                activeMotionSegment = null
+                settleGlideAtStop(rawLatLng, nowMs)
                 pushLocationToPuck(renderedLatLng, renderedBearing, 0f)
                 syncCurrentStreetBannerOverlay()
                 if (cameraController.isFollowing()) {
@@ -2331,7 +2617,7 @@ class MapLibreCarMapEngine(
             if (movedMeters < 0.8 && speedMps < STATIONARY_ENTER_SPEED_MPS) {
                 isVehicleStationary = true
                 currentLatLng = targetLatLng
-                activeMotionSegment = null
+                settleGlideAtStop(targetLatLng, nowMs)
                 pushLocationToPuck(renderedLatLng, renderedBearing, 0f)
                 syncCurrentStreetBannerOverlay()
                 return@post
@@ -2350,14 +2636,18 @@ class MapLibreCarMapEngine(
 
             trimPassedRoutePoints(targetLatLng, force = false)
 
-            animateMotionAndCameraTo(
-                targetLatLng = targetLatLng,
-                targetBearing = resolvedBearing,
-                speedMps = speedMps,
-                distanceToManeuverMeters = currentManeuverApproach?.distanceToNextManeuverMeters,
-                isNavigating = isNavigatingActive,
-                durationMs = (lastGpsIntervalMs * 0.95).toLong()
-            )
+            if (fullRouteWaypoints.size < 2) {
+                routeMotionActive = false
+                navGlide.addFix(targetLatLng.latitude, targetLatLng.longitude, nowMs)
+                glideActive = true
+                startFrameLoop()
+                return@post
+            }
+
+            glideActive = false
+            routeGlide.addFix(targetLatLng.latitude, targetLatLng.longitude, nowMs)
+            routeMotionActive = true
+            startFrameLoop()
         }
     }
 
@@ -2372,7 +2662,6 @@ class MapLibreCarMapEngine(
     override fun recenter() {
         cameraController.resumeFollowing()
         mainHandler.post {
-            activeMotionSegment = null
             applyVisibleAreaCameraPadding(force = true)
             updateWazeCamera(
                 renderedLatLng = renderedLatLng,
@@ -2414,8 +2703,278 @@ class MapLibreCarMapEngine(
         }
     }
 
+    /** Turns 3D building extrusions on or off on the map. */
+    override fun setBuildings3DEnabled(enabled: Boolean) {
+        buildings3DEnabled = enabled
+        mainHandler.post {
+            val style = activeStyle ?: return@post
+            installOrUpdate3dBuildings(style)
+        }
+    }
+
+    /** Android Auto side. Switches the car puck to the teal Waze puck. */
+    override fun setWazePuckOnCarEnabled(enabled: Boolean) {
+        wazePuckOnCarEnabled = enabled
+        mainHandler.post {
+            if (phoneThemeEnabled) return@post
+            val style = activeStyle ?: return@post
+            installOrUpdatePuck(style)
+        }
+    }
+
     override fun destroy() {
-        detachSurface()
+        detachMapView()
+    }
+
+    private fun collectPhonePoiLayerIds(style: Style, poiOnly: Boolean): List<String> {
+        val ids = mutableListOf<String>()
+        for (layer in style.layers) {
+            if (layer !is SymbolLayer) continue
+            val id = layer.id ?: continue
+            val idLower = id.lowercase(java.util.Locale.US)
+            val srcLower = (layer.sourceLayer ?: "").lowercase(java.util.Locale.US)
+            val isOverlay = idLower == SAVED_PLACES_LAYER_ID ||
+                idLower == TURN_ARROW_LAYER_ID ||
+                idLower == TrafficSignalOverlay.LAYER_ID ||
+                MapBrandingOverlay.isOverlaySymbolLayer(id)
+            if (isOverlay) continue
+            val isPoi = idLower.contains("poi") || srcLower.contains("poi")
+            val isLabel = idLower.contains("label") ||
+                idLower.contains("place") ||
+                srcLower == "place"
+            if (isPoi || (!poiOnly && isLabel)) {
+                ids.add(id)
+            }
+        }
+        return ids.distinct()
+    }
+
+    private fun parsePhonePoiHit(feature: Feature, tapPoint: GeoPoint): PhonePoiHit? {
+        val props = feature.properties() ?: return null
+        fun propText(vararg keys: String): String {
+            for (key in keys) {
+                val element = props.get(key) ?: continue
+                if (element.isJsonPrimitive) {
+                    val value = element.asString.trim()
+                    if (value.isNotEmpty() && !value.equals("null", ignoreCase = true)) {
+                        return value
+                    }
+                }
+            }
+            return ""
+        }
+
+        val name = propText("name:en", "name", "name:latin", "brand", "operator", "ref")
+        val rawClass = propText("class", "amenity", "tourism", "shop", "leisure", "office")
+        val subclass = propText("subclass")
+        val category = humanizePoiToken(rawClass).ifBlank { humanizePoiToken(subclass) }
+        if (name.isBlank() && category.isBlank()) return null
+
+        var location: GeoPoint? = null
+        val geometry = feature.geometry()
+        if (geometry is Point) {
+            val lat = geometry.latitude()
+            val lon = geometry.longitude()
+            if (lat in -90.0..90.0 && lon in -180.0..180.0) {
+                val candidate = GeoPoint(lat, lon)
+                if (distanceMetersBetween(candidate, tapPoint) <= 1500.0) {
+                    location = candidate
+                }
+            }
+        }
+
+        val street = propText("street")
+        val houseNumber = propText("housenumber")
+        val city = propText("city", "town", "village")
+        val state = propText("state")
+        val postcode = propText("postcode")
+        val streetLine = listOf(houseNumber, street)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+        val subtitle = listOf(streetLine, city, state, postcode)
+            .filter { it.isNotBlank() }
+            .joinToString(", ")
+            .ifBlank { category }
+
+        val details = LinkedHashMap<String, String>()
+        val fields = listOf(
+            "brand" to "Brand",
+            "operator" to "Operator",
+            "street" to "Street",
+            "housenumber" to "House number",
+            "city" to "City",
+            "state" to "State",
+            "postcode" to "Postcode",
+            "country" to "Country",
+            "website" to "Website",
+            "phone" to "Phone",
+            "opening_hours" to "Open hours",
+            "wikipedia" to "Wikipedia",
+            "description" to "Description",
+            "wheelchair" to "Wheelchair access",
+            "level" to "Level",
+            "ele" to "Elevation",
+            "ref" to "Reference",
+            "layer" to "Layer"
+        )
+        for ((key, label) in fields) {
+            val value = propText(key)
+            if (value.isNotBlank() && value != name) {
+                details[label] = value
+            }
+        }
+        if (subclass.isNotBlank() && !subclass.equals(rawClass, ignoreCase = true)) {
+            val extraCategory = humanizePoiToken(subclass)
+            if (extraCategory.isNotBlank() && extraCategory != category) {
+                details["Subclass"] = extraCategory
+            }
+        }
+
+        return PhonePoiHit(
+            name = name.ifBlank { category.ifBlank { "Place" } },
+            category = category,
+            subtitle = subtitle,
+            location = location,
+            details = details,
+            layerId = "poi"
+        )
+    }
+
+    private fun humanizePoiToken(raw: String): String = raw
+        .trim()
+        .replace('_', ' ')
+        .split(' ')
+        .filter { it.isNotBlank() }
+        .joinToString(" ") { word ->
+            word.replaceFirstChar { ch ->
+                if (ch.isLowerCase()) ch.titlecase(java.util.Locale.US) else ch.toString()
+            }
+        }
+
+    private fun installOrUpdatePhoneDroppedPin(style: Style) {
+        if (!phoneThemeEnabled) return
+        if (style.getImage(PHONE_PIN_ICON_ID) == null) {
+            style.addImage(PHONE_PIN_ICON_ID, createPhoneDroppedPinBitmap())
+        }
+        val pin = phoneDroppedPin
+        val feature = if (pin != null) {
+            Feature.fromGeometry(Point.fromLngLat(pin.longitude, pin.latitude))
+        } else {
+            null
+        }
+        val collection = FeatureCollection.fromFeatures(listOfNotNull(feature))
+        val existingSource = style.getSourceAs<GeoJsonSource>(PHONE_PIN_SOURCE_ID)
+        if (existingSource != null) {
+            existingSource.setGeoJson(collection)
+        } else {
+            style.addSource(GeoJsonSource(PHONE_PIN_SOURCE_ID, collection))
+        }
+        if (style.getLayerAs<SymbolLayer>(PHONE_PIN_LAYER_ID) == null) {
+            val layer = SymbolLayer(PHONE_PIN_LAYER_ID, PHONE_PIN_SOURCE_ID).withProperties(
+                PropertyFactory.iconImage(PHONE_PIN_ICON_ID),
+                PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true)
+            )
+            style.addLayer(layer)
+        }
+    }
+
+    private fun installOrUpdatePhonePreviewRoute(style: Style) {
+        if (!phoneThemeEnabled) return
+        val waypoints = phonePreviewWaypoints
+        val points = waypoints.map { Point.fromLngLat(it.longitude, it.latitude) }
+        val lineFeature = if (points.size >= 2) {
+            Feature.fromGeometry(LineString.fromLngLats(points))
+        } else {
+            Feature.fromGeometry(LineString.fromLngLats(emptyList<Point>()))
+        }
+        val existingSource = style.getSourceAs<GeoJsonSource>(PHONE_PREVIEW_SOURCE_ID)
+        if (existingSource != null) {
+            existingSource.setGeoJson(lineFeature)
+        } else {
+            style.addSource(GeoJsonSource(PHONE_PREVIEW_SOURCE_ID, lineFeature))
+        }
+
+        if (style.getLayerAs<LineLayer>(PHONE_PREVIEW_CASING_LAYER_ID) == null) {
+            val casing = LineLayer(PHONE_PREVIEW_CASING_LAYER_ID, PHONE_PREVIEW_SOURCE_ID).withProperties(
+                PropertyFactory.lineColor("#0B4A5E".toColorInt()),
+                PropertyFactory.lineWidth(22f),
+                PropertyFactory.lineOpacity(0.95f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
+            )
+            style.addLayer(casing)
+        }
+        if (style.getLayerAs<LineLayer>(PHONE_PREVIEW_LAYER_ID) == null) {
+            val line = LineLayer(PHONE_PREVIEW_LAYER_ID, PHONE_PREVIEW_SOURCE_ID).withProperties(
+                PropertyFactory.lineColor("#22D3EE".toColorInt()),
+                PropertyFactory.lineWidth(14f),
+                PropertyFactory.lineOpacity(1.0f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
+            )
+            style.addLayer(line)
+        }
+
+        val destination = waypoints.lastOrNull()
+        val destFeature = if (destination != null) {
+            Feature.fromGeometry(Point.fromLngLat(destination.longitude, destination.latitude))
+        } else {
+            null
+        }
+        val destCollection = FeatureCollection.fromFeatures(listOfNotNull(destFeature))
+        val existingDestSource = style.getSourceAs<GeoJsonSource>(PHONE_PREVIEW_DEST_SOURCE_ID)
+        if (existingDestSource != null) {
+            existingDestSource.setGeoJson(destCollection)
+        } else {
+            style.addSource(GeoJsonSource(PHONE_PREVIEW_DEST_SOURCE_ID, destCollection))
+        }
+        if (style.getLayerAs<CircleLayer>(PHONE_PREVIEW_DEST_LAYER_ID) == null) {
+            val destLayer = CircleLayer(PHONE_PREVIEW_DEST_LAYER_ID, PHONE_PREVIEW_DEST_SOURCE_ID).withProperties(
+                PropertyFactory.circleRadius(9f),
+                PropertyFactory.circleColor("#2563EB".toColorInt()),
+                PropertyFactory.circleStrokeColor(Color.WHITE),
+                PropertyFactory.circleStrokeWidth(3.5f)
+            )
+            style.addLayer(destLayer)
+        }
+    }
+
+    private fun createPhoneDroppedPinBitmap(): Bitmap {
+        val width = 96
+        val height = 128
+        val bitmap = createBitmap(width, height)
+        val canvas = Canvas(bitmap)
+        val cx = width / 2f
+        val cy = 42f
+        val radius = 28f
+
+        val tail = Path().apply {
+            moveTo(cx - radius * 0.62f, cy + radius * 0.55f)
+            lineTo(cx, height - 8f)
+            lineTo(cx + radius * 0.62f, cy + radius * 0.55f)
+            close()
+        }
+        val bluePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = "#2563EB".toColorInt()
+            style = Paint.Style.FILL
+        }
+        val whiteStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 5f
+        }
+        canvas.drawPath(tail, bluePaint)
+        canvas.drawPath(tail, whiteStroke)
+        canvas.drawCircle(cx, cy, radius, bluePaint)
+        canvas.drawCircle(cx, cy, radius, whiteStroke)
+        val innerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, radius * 0.38f, innerPaint)
+        return bitmap
     }
 
     private fun createBadgeShell(fillColorHex: String): Pair<Bitmap, Canvas> {
@@ -2691,12 +3250,18 @@ class MapLibreCarMapEngine(
         private const val ROUTE_TRIM_MIN_MOVE_METERS = 8.0
         private const val STATIONARY_ENTER_SPEED_MPS = 0.7f
         private const val STATIONARY_EXIT_SPEED_MPS = 1.2f
+        private const val STOP_SETTLE_MIN_METERS = 0.6
         private const val ZOOM_FOLLOW_RATE = 5.5
         private const val TILT_FOLLOW_RATE = 5.0
         private const val BEARING_FOLLOW_RATE = 7.5
         private const val TARGET_FOLLOW_RATE = 9.0
 
         private const val PUCK_IMAGE_ID = "razornav-puck"
+        private const val PHONE_PUCK_MAX_SCALE = 1.18f
+        private const val PHONE_PUCK_MIN_SCALE = 0.98f
+        private const val CAR_PUCK_MAX_SCALE = 0.76f
+        private const val CAR_PUCK_MIN_SCALE = 0.62f
+        private const val BUILDINGS_3D_OPACITY = 0.92f
         private const val ROUTE_SOURCE_ID = "razornav-route-source"
         private const val ROUTE_CASING_LAYER_ID = "razornav-route-casing-layer"
         private const val ROUTE_LAYER_ID = "razornav-route-layer"
@@ -2713,6 +3278,14 @@ class MapLibreCarMapEngine(
         private const val STREET_LIGHTS_HALO_LAYER_ID = "street_lights_halo"
         private const val STREET_LIGHTS_CORE_LAYER_ID = "street_lights_core"
         private const val POI_ICONS_LAYER_ID = "razornav-poi-icons-layer"
+        private const val PHONE_PIN_ICON_ID = "razornav-phone-pin-icon"
+        private const val PHONE_PIN_SOURCE_ID = "razornav-phone-pin-source"
+        private const val PHONE_PIN_LAYER_ID = "razornav-phone-pin-layer"
+        private const val PHONE_PREVIEW_SOURCE_ID = "razornav-phone-preview-source"
+        private const val PHONE_PREVIEW_CASING_LAYER_ID = "razornav-phone-preview-casing-layer"
+        private const val PHONE_PREVIEW_LAYER_ID = "razornav-phone-preview-layer"
+        private const val PHONE_PREVIEW_DEST_SOURCE_ID = "razornav-phone-preview-dest-source"
+        private const val PHONE_PREVIEW_DEST_LAYER_ID = "razornav-phone-preview-dest-layer"
         private const val POI_FUEL_ICON_ID = "razornav-poi-fuel"
         private const val POI_GROCERY_ICON_ID = "razornav-poi-grocery"
         private const val POI_FOOD_ICON_ID = "razornav-poi-food"

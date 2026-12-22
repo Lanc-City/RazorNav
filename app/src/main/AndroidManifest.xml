@@ -29,6 +29,18 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".phone.PhoneNavigationActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".phone.PhoneSearchActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".phone.PhoneSettingsActivity"
+            android:exported="false" />
+
         <meta-data
             android:name="com.google.android.gms.car.application"
             android:resource="@xml/automotive_app_desc" />

@@ -31,6 +31,7 @@ class RazorNavCameraController {
     private var isFollowingUser: Boolean = true
     private var isNavigating: Boolean = false
     private var is3DEnabled: Boolean = true
+    private var isPhoneCloseUpEnabled: Boolean = false
 
     fun isFollowing(): Boolean = isFollowingUser
 
@@ -40,6 +41,11 @@ class RazorNavCameraController {
 
     fun set3DEnabled(enabled: Boolean) {
         is3DEnabled = enabled
+    }
+
+    /** Phone side only. Tightens the driving camera while navigating. */
+    fun setPhoneCloseUpEnabled(enabled: Boolean) {
+        isPhoneCloseUpEnabled = enabled
     }
 
     fun updateSurfaceSize(widthPx: Int, heightPx: Int) {
@@ -63,49 +69,81 @@ class RazorNavCameraController {
         isFollowingUser = true
     }
 
+    private fun isWidescreenDisplay(): Boolean {
+        if (surfaceWidthPx <= 0 || surfaceHeightPx <= 0) return false
+        return surfaceWidthPx.toDouble() / surfaceHeightPx.toDouble() >= WIDESCREEN_ASPECT
+    }
+
+    private fun lerp(from: Double, to: Double, fraction: Double): Double {
+        return from + (to - from) * fraction.coerceIn(0.0, 1.0)
+    }
+
     fun computeWazeTargets(
         speedMps: Float,
         distanceToNextManeuverMeters: Double?,
         isNavigating: Boolean
     ): Pair<Double, Double> {
-        if (!isNavigating) {
-            return 16.50 to (if (is3DEnabled) 20.0 else 0.0)
-        }
-
         val speedMph = max(0.0, speedMps.toDouble() * MPS_TO_MPH)
-
-        val baseZoom = when {
-            speedMph < 15.0 -> 17.85
-            speedMph < 45.0 -> 17.85 - ((speedMph - 15.0) / 30.0) * 0.80
-            speedMph < 70.0 -> 17.05 - ((speedMph - 45.0) / 25.0) * 0.95
-            else -> 16.10
+        val zoomBoost = if (isWidescreenDisplay()) WIDESCREEN_ZOOM_BOOST else 0.0
+        val phoneBoost = if (isPhoneCloseUpEnabled) {
+            PHONE_CLOSE_UP_ZOOM_BOOST
+        } else {
+            0.0
         }
 
+        // Close-up speed curve: residential -> city/arterial -> highway.
+        val speedZoom = when {
+            speedMph <= 25.0 -> ZOOM_RESIDENTIAL
+            speedMph < 29.0 -> lerp(ZOOM_RESIDENTIAL, ZOOM_CITY, (speedMph - 25.0) / 4.0)
+            speedMph <= 45.0 -> ZOOM_CITY
+            speedMph < 49.0 -> lerp(ZOOM_CITY, ZOOM_HIGHWAY, (speedMph - 45.0) / 4.0)
+            else -> ZOOM_HIGHWAY
+        }
+        val baseZoom = speedZoom + zoomBoost + phoneBoost
+
+        // Steep Waze-style driving tilt: ~45 deg stopped, 57 deg when moving.
+        // The phone close-up adds tilt in idle and in navigation. Wide car
+        // displays get extra tilt to match the Waze car view.
+        val tiltBoost = when {
+            isPhoneCloseUpEnabled -> PHONE_CLOSE_UP_TILT_BOOST
+            isWidescreenDisplay() -> WIDESCREEN_TILT_BOOST
+            else -> 0.0
+        }
+        val maxNavZoom = if (isPhoneCloseUpEnabled) PHONE_MAX_NAV_ZOOM else MAX_NAV_ZOOM
         val baseTilt = if (!is3DEnabled) {
             0.0
+        } else if (speedMph <= STOPPED_TILT_MAX_MPH) {
+            TILT_STOPPED + tiltBoost
+        } else if (speedMph < DRIVING_TILT_FULL_MPH) {
+            lerp(
+                TILT_STOPPED,
+                TILT_DRIVING,
+                (speedMph - STOPPED_TILT_MAX_MPH) /
+                    (DRIVING_TILT_FULL_MPH - STOPPED_TILT_MAX_MPH)
+            ) + tiltBoost
         } else {
-            when {
-                speedMph < 30.0 -> 60.0
-                speedMph < 60.0 -> 60.0 - ((speedMph - 30.0) / 30.0) * 3.0
-                else -> 57.0
-            }
+            TILT_DRIVING + tiltBoost
         }
 
-        val (proximityZoom, proximityTilt) = if (
-            speedMph >= 2.0 &&
-            distanceToNextManeuverMeters != null &&
-            distanceToNextManeuverMeters in 10.0..150.0
-        ) {
-            val proximity = 1.0 - (distanceToNextManeuverMeters / 150.0)
-            (proximity * 0.20) to (-proximity * 1.5)
-        } else {
-            0.0 to 0.0
+        val maneuverDistance = distanceToNextManeuverMeters
+        val inManeuverZone = isNavigating &&
+            maneuverDistance != null &&
+            maneuverDistance in 0.0..MANEUVER_PUNCH_DISTANCE_M
+        if (!inManeuverZone) {
+            val targetZoom = baseZoom.coerceIn(MIN_ZOOM, maxNavZoom)
+            val targetTilt = if (is3DEnabled) baseTilt.coerceIn(0.0, MAX_TILT) else 0.0
+            return targetZoom to targetTilt
         }
 
-        val targetZoom = (baseZoom + proximityZoom).coerceIn(MIN_ZOOM, MAX_NAV_ZOOM)
-        val targetTilt = if (is3DEnabled) (baseTilt + proximityTilt).coerceIn(0.0, MAX_TILT) else 0.0
+        val closeness = 1.0 - (maneuverDistance!! / MANEUVER_PUNCH_DISTANCE_M).coerceIn(0.0, 1.0)
+        val strength = closeness * closeness * (3.0 - 2.0 * closeness)
+        val maneuverZoom = (if (zoomBoost > 0.0) ZOOM_MANEUVER_WIDESCREEN else ZOOM_MANEUVER) + phoneBoost
+        val maneuverTilt = if (is3DEnabled) TILT_MANEUVER + tiltBoost else 0.0
+        val targetZoom = lerp(baseZoom, max(baseZoom, maneuverZoom), strength)
+        val targetTilt = lerp(baseTilt, maneuverTilt, strength)
 
-        return targetZoom to targetTilt
+        return targetZoom.coerceIn(MIN_ZOOM, maxNavZoom) to
+            targetTilt.coerceIn(0.0, MAX_TILT)
     }
 
     fun computePadding(): CameraPaddingInsets {
@@ -123,16 +161,31 @@ class RazorNavCameraController {
         val safeRight = if (hasValidRect) (w - rect.right).coerceIn(0, w / 2) else 0
         val safeBottom = if (hasValidRect) (h - rect.bottom).coerceIn(0, h / 2) else 0
 
-        val extraTopForLookahead = if (isNavigating && is3DEnabled) {
-            val visibleH = (h - safeTop - safeBottom).coerceAtLeast(0)
-            (visibleH * 0.42).toInt().coerceAtMost((h * 0.55).toInt())
+        val visibleW = (w - safeLeft - safeRight).coerceAtLeast(0)
+        val visibleH = (h - safeTop - safeBottom).coerceAtLeast(0)
+
+        // Driving tracking pushes the puck down to open up the road ahead.
+        // Route overview and manual pan/zoom keep the plain visible area.
+        val drivingFollow = isFollowingUser && is3DEnabled
+        val topFraction = if (isPhoneCloseUpEnabled) {
+            PUCK_TOP_PADDING_FRACTION_PHONE
+        } else {
+            PUCK_TOP_PADDING_FRACTION
+        }
+        val extraTop = if (drivingFollow) {
+            (visibleH * topFraction).toInt()
+        } else {
+            0
+        }
+        val carLeftPad = if (drivingFollow && isWidescreenDisplay()) {
+            (visibleW * CAR_LEFT_PADDING_FRACTION).toInt()
         } else {
             0
         }
 
         return CameraPaddingInsets(
-            left = safeLeft,
-            top = (safeTop + extraTopForLookahead).coerceIn(0, (h * 0.70).toInt()),
+            left = (safeLeft + carLeftPad).coerceIn(0, w / 2),
+            top = (safeTop + extraTop).coerceIn(0, (h * 0.75).toInt()),
             right = safeRight,
             bottom = safeBottom
         )
@@ -254,9 +307,29 @@ class RazorNavCameraController {
 
     companion object {
         const val MIN_ZOOM: Double = 4.0
-        const val MAX_ZOOM: Double = 18.60
-        const val MAX_NAV_ZOOM: Double = 18.20
+        const val MAX_ZOOM: Double = 19.60
+        const val MAX_NAV_ZOOM: Double = 19.20
         const val MAX_TILT: Double = 60.0
+        const val WIDESCREEN_ASPECT: Double = 1.35
+        const val WIDESCREEN_ZOOM_BOOST: Double = 1.6
+        const val WIDESCREEN_TILT_BOOST: Double = 5.0
+        const val PUCK_TOP_PADDING_FRACTION: Double = 0.58
+        const val PUCK_TOP_PADDING_FRACTION_PHONE: Double = 0.56
+        const val PHONE_CLOSE_UP_ZOOM_BOOST: Double = 1.70
+        const val PHONE_CLOSE_UP_TILT_BOOST: Double = 5.0
+        const val PHONE_MAX_NAV_ZOOM: Double = 19.50
+        const val CAR_LEFT_PADDING_FRACTION: Double = 0.04
+        const val ZOOM_RESIDENTIAL: Double = 17.6
+        const val ZOOM_CITY: Double = 16.8
+        const val ZOOM_HIGHWAY: Double = 15.8
+        const val ZOOM_MANEUVER: Double = 18.2
+        const val ZOOM_MANEUVER_WIDESCREEN: Double = 19.2
+        const val TILT_STOPPED: Double = 45.0
+        const val TILT_DRIVING: Double = 57.0
+        const val TILT_MANEUVER: Double = 48.0
+        const val STOPPED_TILT_MAX_MPH: Double = 3.0
+        const val DRIVING_TILT_FULL_MPH: Double = 15.0
+        const val MANEUVER_PUNCH_DISTANCE_M: Double = 150.0
         const val MPS_TO_MPH: Double = 2.236936
         const val HEADING_FREEZE_SPEED_MPS: Float = 1.2f
         const val STATIONARY_ENTER_SPEED_MPS: Float = 0.7f

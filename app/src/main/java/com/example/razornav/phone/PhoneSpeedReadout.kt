@@ -1,0 +1,273 @@
+package com.example.razornav.phone
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.graphics.toColorInt
+import com.example.razornav.R
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * Phone speed cluster. It mirrors the Android Auto speed pill and speed
+ * limit sign with the phone dark/blue styling: a circular MPH readout, a
+ * circular SPEED LIMIT sign that hides when no limit is known, and a red
+ * over-speed pill state. All speeds are in mph.
+ */
+class PhoneSpeedCluster(private val context: Context) {
+    val view: LinearLayout
+
+    private val speedPillBg: GradientDrawable
+    private val speedValueView: TextView
+    private val limitSignView: LinearLayout
+    private val limitValueView: TextView
+
+    private var candidateLimitInt: Int? = null
+    private var candidateLimitStreak: Int = 0
+    private var confirmedLimitMph: Double? = null
+
+    init {
+        val dp = { value: Int -> PhoneUi.dp(context, value) }
+        val circleDiameter = dp(56)
+
+        speedPillBg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor("#121212".toColorInt())
+            setStroke(dp(2), "#3B82F6".toColorInt())
+        }
+        speedValueView = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            includeFontPadding = false
+        }
+        val mphLabel = TextView(context).apply {
+            text = context.getString(R.string.hud_mph)
+            setTextColor("#60A5FA".toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 1
+            includeFontPadding = false
+        }
+        val speedPill = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = speedPillBg
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            addView(speedValueView)
+            addView(
+                mphLabel,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(1) }
+            )
+        }
+
+        val signBg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor("#121212".toColorInt())
+            setStroke(dp(2), "#3B82F6".toColorInt())
+        }
+        val signHeader = TextView(context).apply {
+            text = context.getString(R.string.hud_speed_limit_label)
+            setTextColor("#60A5FA".toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 2
+            includeFontPadding = false
+            setLineSpacing(0f, 0.9f)
+        }
+        limitValueView = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 1
+            includeFontPadding = false
+        }
+        limitSignView = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = signBg
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+            addView(signHeader)
+            addView(
+                limitValueView,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
+        view = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(
+                speedPill,
+                LinearLayout.LayoutParams(circleDiameter, circleDiameter)
+            )
+            addView(
+                limitSignView,
+                LinearLayout.LayoutParams(circleDiameter, circleDiameter).apply {
+                    leftMargin = dp(6)
+                }
+            )
+        }
+    }
+
+    fun render(state: PhoneHudState) {
+        val speedMph = if (state.speedMph >= 0) state.speedMph.toDouble() else null
+        speedValueView.text = context.getString(
+            R.string.hud_speed_value,
+            state.speedMph.coerceAtLeast(0)
+        )
+
+        val limitMph = resolveStabilizedSpeedLimit(state.speedLimitMph?.toDouble())
+        val normalFill = "#121212"
+        val normalStroke = "#3B82F6"
+        if (limitMph != null && limitMph > 0.0) {
+            val displayLimit = limitMph.roundToInt()
+            limitValueView.text = context.getString(R.string.hud_speed_limit_value, displayLimit)
+            limitSignView.visibility = View.VISIBLE
+            val speeding = speedMph != null &&
+                speedMph > (limitMph + state.speedAlertThresholdMph.toDouble())
+            if (speeding) {
+                speedPillBg.setColor("#7F1D1D".toColorInt())
+                speedPillBg.setStroke(PhoneUi.dp(context, 2), "#EF4444".toColorInt())
+                speedValueView.setTextColor("#FEF2F2".toColorInt())
+            } else {
+                speedPillBg.setColor(normalFill.toColorInt())
+                speedPillBg.setStroke(PhoneUi.dp(context, 2), normalStroke.toColorInt())
+                speedValueView.setTextColor(Color.WHITE)
+            }
+        } else {
+            limitSignView.visibility = View.GONE
+            speedPillBg.setColor(normalFill.toColorInt())
+            speedPillBg.setStroke(PhoneUi.dp(context, 2), normalStroke.toColorInt())
+            speedValueView.setTextColor(Color.WHITE)
+        }
+    }
+
+    private fun resolveStabilizedSpeedLimit(rawLimitMph: Double?): Double? {
+        if (rawLimitMph == null || rawLimitMph <= 0.0) {
+            candidateLimitInt = null
+            candidateLimitStreak = 0
+            confirmedLimitMph = null
+            return null
+        }
+        val rounded = rawLimitMph.roundToInt()
+        val currentConfirmed = confirmedLimitMph?.roundToInt()
+        if (currentConfirmed == null) {
+            confirmedLimitMph = rounded.toDouble()
+            candidateLimitInt = rounded
+            candidateLimitStreak = 1
+            return confirmedLimitMph
+        }
+        if (rounded == currentConfirmed) {
+            candidateLimitInt = rounded
+            candidateLimitStreak = 0
+            return confirmedLimitMph
+        }
+        if (candidateLimitInt == rounded) {
+            candidateLimitStreak++
+        } else {
+            candidateLimitInt = rounded
+            candidateLimitStreak = 1
+        }
+        val jumpDelta = abs(rounded - currentConfirmed)
+        if (candidateLimitStreak >= 2 || jumpDelta >= 10) {
+            confirmedLimitMph = rounded.toDouble()
+            candidateLimitStreak = 0
+        }
+        return confirmedLimitMph
+    }
+}
+
+/**
+ * Idle phone map speed readout. It is the round MPH dial at the lower-left
+ * corner of the map, like the photo. It always shows the live speed in mph,
+ * even when no route is active.
+ */
+class PhoneIdleSpeedReadout(private val context: Context) {
+    val view: LinearLayout
+
+    private val ringBg: GradientDrawable
+    private val speedValueView: TextView
+
+    init {
+        val dp = { value: Int -> PhoneUi.dp(context, value) }
+        val diameter = dp(96)
+
+        ringBg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor("#121212".toColorInt())
+            setStroke(dp(6), "#4B5563".toColorInt())
+        }
+        speedValueView = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 32f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            includeFontPadding = false
+        }
+        val mphLabel = TextView(context).apply {
+            text = context.getString(R.string.hud_mph)
+            setTextColor("#E5E7EB".toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 1
+            includeFontPadding = false
+        }
+
+        view = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = ringBg
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            addView(speedValueView)
+            addView(
+                mphLabel,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(1) }
+            )
+        }
+        view.layoutParams = FrameLayout.LayoutParams(diameter, diameter)
+        render(PhoneHudState())
+    }
+
+    fun render(state: PhoneHudState) {
+        speedValueView.text = context.getString(
+            R.string.hud_speed_value,
+            state.speedMph.coerceAtLeast(0)
+        )
+        val limit = state.speedLimitMph
+        val speeding = limit != null && limit > 0 &&
+            state.speedMph > limit + state.speedAlertThresholdMph
+        if (speeding) {
+            ringBg.setColor("#7F1D1D".toColorInt())
+            ringBg.setStroke(PhoneUi.dp(context, 6), "#EF4444".toColorInt())
+            speedValueView.setTextColor("#FEF2F2".toColorInt())
+        } else {
+            ringBg.setColor("#121212".toColorInt())
+            ringBg.setStroke(PhoneUi.dp(context, 6), "#4B5563".toColorInt())
+            speedValueView.setTextColor(Color.WHITE)
+        }
+    }
+}

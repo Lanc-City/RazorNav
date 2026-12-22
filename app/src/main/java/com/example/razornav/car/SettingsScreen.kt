@@ -25,6 +25,8 @@ class SettingsScreen(
     private val onThemeChanged: (Boolean) -> Unit = {},
     private val onDarkLightsChanged: (Boolean) -> Unit = {},
     private val onTrafficSignalsChanged: (Boolean) -> Unit = {},
+    private val onBuildings3DChanged: (Boolean) -> Unit = {},
+    private val onWazePuckChanged: (Boolean) -> Unit = {},
     private val onSpeedAlertSettingsChanged: () -> Unit = {}
 ) : Screen(carContext) {
 
@@ -43,6 +45,8 @@ class SettingsScreen(
         val effectiveMode = settingsManager.resolveEffectiveMapStyleMode()
         val isDarkLightsEnabled = settingsManager.isDarkModeLightsEnabled
         val isTrafficSignalsEnabled = settingsManager.isTrafficSignalsEnabled
+        val isBuildings3DEnabled = settingsManager.isBuildings3DEnabled
+        val isWazePuckEnabled = settingsManager.isWazePuckOnAndroidAutoEnabled
         val isVoiceEnabled = settingsManager.isVoiceGuidanceEnabled
         val isSpeedAlertEnabled = settingsManager.isSpeedAlertEnabled
         val isSchoolAlertEnabled = settingsManager.isSchoolZoneAlertEnabled
@@ -130,6 +134,46 @@ class SettingsScreen(
                     invalidate()
                 }
                     .setChecked(isTrafficSignalsEnabled)
+                    .build()
+            )
+            .build()
+
+        val buildings3DRow = Row.Builder()
+            .setTitle("3D Buildings")
+            .addText(
+                if (isBuildings3DEnabled) {
+                    "3D buildings shown in 3D map mode"
+                } else {
+                    "3D buildings hidden"
+                }
+            )
+            .setToggle(
+                Toggle.Builder { enabled ->
+                    settingsManager.isBuildings3DEnabled = enabled
+                    onBuildings3DChanged(enabled)
+                    invalidate()
+                }
+                    .setChecked(isBuildings3DEnabled)
+                    .build()
+            )
+            .build()
+
+        val wazePuckRow = Row.Builder()
+            .setTitle("Waze Puck on Android Auto")
+            .addText(
+                if (isWazePuckEnabled) {
+                    "Teal Waze arrow puck on the car screen"
+                } else {
+                    "Default blue arrow puck on the car screen"
+                }
+            )
+            .setToggle(
+                Toggle.Builder { enabled ->
+                    settingsManager.isWazePuckOnAndroidAutoEnabled = enabled
+                    onWazePuckChanged(enabled)
+                    invalidate()
+                }
+                    .setChecked(isWazePuckEnabled)
                     .build()
             )
             .build()
@@ -278,6 +322,8 @@ class SettingsScreen(
             .addItem(mapStyleRow)
             .addItem(darkLightsRow)
             .addItem(trafficSignalsRow)
+            .addItem(buildings3DRow)
+            .addItem(wazePuckRow)
             .addItem(voiceRow)
             .addItem(speedAlertToggleRow)
             .addItem(speedThresholdRow)
