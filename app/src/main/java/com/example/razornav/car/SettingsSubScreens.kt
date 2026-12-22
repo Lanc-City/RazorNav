@@ -239,6 +239,7 @@ class CarNavigationSettingsScreen(
         val isLaneGuidanceEnabled = settingsManager.laneGuidanceEnabled
         val speedCamerasEnabled = settingsManager.speedCamerasEnabled
         val redLightCamerasEnabled = settingsManager.redLightCamerasEnabled
+        val alprCamerasEnabled = settingsManager.alprCamerasEnabled
         val speedCameraVoiceEnabled = settingsManager.speedCameraVoiceEnabled
         val isVoiceEnabled = settingsManager.isVoiceGuidanceEnabled
         val isSpeedAlertEnabled = settingsManager.isSpeedAlertEnabled
@@ -347,14 +348,28 @@ class CarNavigationSettingsScreen(
             )
             .build()
 
-        val anyCameraAlertsEnabled = speedCamerasEnabled || redLightCamerasEnabled
+        val alprCamerasRow = Row.Builder()
+            .setTitle("License plate readers (DeFlock)")
+            .addText("Show DeFlock ALPR cameras on the map and warn ahead.")
+            .setToggle(
+                Toggle.Builder { enabled ->
+                    settingsManager.alprCamerasEnabled = enabled
+                    callbacks.onSpeedCameraSettingsChanged()
+                    invalidate()
+                }
+                    .setChecked(alprCamerasEnabled)
+                    .build()
+            )
+            .build()
+
+        val anyCameraAlertsEnabled = speedCamerasEnabled || redLightCamerasEnabled || alprCamerasEnabled
         val speedCameraVoiceRow = Row.Builder()
             .setTitle("Speed camera voice alerts")
             .addText("Speak a warning when approaching a camera.")
             .setEnabled(anyCameraAlertsEnabled)
             .setToggle(
                 Toggle.Builder { enabled ->
-                    if (settingsManager.speedCamerasEnabled || settingsManager.redLightCamerasEnabled) {
+                    if (settingsManager.speedCamerasEnabled || settingsManager.redLightCamerasEnabled || settingsManager.alprCamerasEnabled) {
                         settingsManager.speedCameraVoiceEnabled = enabled
                         callbacks.onSpeedCameraSettingsChanged()
                         invalidate()
@@ -458,6 +473,7 @@ class CarNavigationSettingsScreen(
             .addItem(parkedCarPinRow)
             .addItem(speedCamerasRow)
             .addItem(redLightCamerasRow)
+            .addItem(alprCamerasRow)
             .addItem(speedCameraVoiceRow)
             .addItem(voiceRow)
             .addItem(speedAlertToggleRow)
@@ -486,7 +502,9 @@ class CarRoadAlertsSettingsScreen(
 ) : Screen(carContext) {
 
     override fun onGetTemplate(): Template {
-        val liveEnabled = settingsManager.isLiveWazeReportsEnabled
+        val openDataOnly = settingsManager.isOpenDataOnlyEnabled
+        val wazeAllowed = !openDataOnly
+        val liveEnabled = settingsManager.isLiveWazeReportsEnabled && wazeAllowed
 
         fun toggleRow(
             title: String,
@@ -513,14 +531,37 @@ class CarRoadAlertsSettingsScreen(
         val itemList = ItemList.Builder()
             .addItem(
                 toggleRow(
+                    title = "Use without Google",
+                    subtitle = "Skip Google-backed services. Use OpenFreeMap, Overpass and DeFlock only.",
+                    checked = openDataOnly,
+                    enabled = true
+                ) { enabled ->
+                    settingsManager.isOpenDataOnlyEnabled = enabled
+                }
+            )
+            .addItem(
+                toggleRow(
+                    title = "License plate readers (DeFlock)",
+                    subtitle = "Show DeFlock ALPR cameras on the map and warn ahead.",
+                    checked = settingsManager.alprCamerasEnabled,
+                    enabled = true
+                ) { enabled ->
+                    settingsManager.alprCamerasEnabled = enabled
+                    callbacks.onSpeedCameraSettingsChanged()
+                }
+            )
+            .addItem(
+                toggleRow(
                     title = "Live Waze reports",
-                    subtitle = if (liveEnabled) {
+                    subtitle = if (!wazeAllowed) {
+                        "Off while Use without Google is on. No Waze requests are sent."
+                    } else if (liveEnabled) {
                         "Anonymous Waze road alerts and cameras. Off stops all Waze network requests."
                     } else {
                         "Off. No Waze network requests are sent."
                     },
                     checked = liveEnabled,
-                    enabled = true
+                    enabled = wazeAllowed
                 ) { enabled ->
                     settingsManager.isLiveWazeReportsEnabled = enabled
                 }
@@ -528,6 +569,15 @@ class CarRoadAlertsSettingsScreen(
             .addItem(
                 toggleRow("Live traffic (Waze)", "Show live Waze traffic lines on the map.", settingsManager.isWazeTrafficEnabled) {
                     settingsManager.isWazeTrafficEnabled = it
+                }
+            )
+            .addItem(
+                toggleRow(
+                    "Route traffic colors",
+                    "Color matching route segments with live Waze traffic levels.",
+                    settingsManager.isRouteTrafficColorsEnabled
+                ) {
+                    settingsManager.isRouteTrafficColorsEnabled = it
                 }
             )
             .addItem(

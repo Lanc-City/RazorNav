@@ -64,15 +64,18 @@ class CameraCard(context: Context) {
         titleView.text = when {
             combined -> "Speed and red-light cameras"
             camera.kind == CameraKind.RED_LIGHT -> "Red-light camera"
+            camera.kind == CameraKind.ALPR -> "License plate reader"
             else -> "Speed camera"
         }
         val distanceText = formatDistance(distanceMeters)
-        detailView.text = if (camera.kind == CameraKind.SPEED || combined) {
-            camera.maxSpeedMph?.let { mph ->
+        detailView.text = when {
+            combined || camera.kind == CameraKind.SPEED -> camera.maxSpeedMph?.let { mph ->
                 String.format(Locale.US, "%d mph limit • %s ahead", mph, distanceText)
             } ?: "$distanceText ahead"
-        } else {
-            "$distanceText ahead"
+            camera.kind == CameraKind.ALPR -> camera.operatorName?.let { operator ->
+                "$operator • $distanceText ahead"
+            } ?: "$distanceText ahead"
+            else -> "$distanceText ahead"
         }
         view.visibility = View.VISIBLE
         handler.removeCallbacks(hideRunnable)

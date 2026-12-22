@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
@@ -166,18 +167,8 @@ class TurnNotificationService : Service() {
             title = "",
             distanceText = ""
         )
-        runCatching {
-            ServiceCompat.startForeground(
-                this,
-                TurnNotificationController.NOTIFICATION_ID,
-                fallback,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            )
-        }.onFailure {
-            runCatching {
-                @Suppress("DEPRECATION")
-                startForeground(TurnNotificationController.NOTIFICATION_ID, fallback)
-            }
+        if (enterForeground(fallback)) {
+            TurnNotificationController.onServiceStarted()
         }
     }
 
@@ -198,26 +189,51 @@ class TurnNotificationService : Service() {
             title,
             content
         )
-        val started = runCatching {
-            ServiceCompat.startForeground(
-                this,
-                TurnNotificationController.NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            )
-        }.isSuccess
-        if (started) {
+        if (enterForeground(notification)) {
             TurnNotificationController.onServiceStarted()
         } else {
+            // Never leave a startForegroundService() request pending: post
+            // the guidance as a normal notification and stop the service.
             runCatching {
                 NotificationManagerCompat.from(this).notify(
                     TurnNotificationController.NOTIFICATION_ID,
                     notification
                 )
             }
-            TurnNotificationController.onServiceStarted()
+            TurnNotificationController.onServiceStopped()
+            stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    private fun enterForeground(notification: Notification): Boolean {
+        val types = listOf(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        )
+        for (type in types) {
+            val entered = runCatching {
+                ServiceCompat.startForeground(
+                    this,
+                    TurnNotificationController.NOTIFICATION_ID,
+                    notification,
+                    type
+                )
+            }.onFailure { error ->
+                Log.w(
+                    "TurnNotification",
+                    "startForeground failed for type=$type",
+                    error
+                )
+            }.isSuccess
+            if (entered) return true
+        }
+        return runCatching {
+            @Suppress("DEPRECATION")
+            startForeground(TurnNotificationController.NOTIFICATION_ID, notification)
+        }.onFailure { error ->
+            Log.e("TurnNotification", "startForeground failed", error)
+        }.isSuccess
     }
 
     override fun onDestroy() {

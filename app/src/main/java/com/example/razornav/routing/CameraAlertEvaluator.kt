@@ -47,9 +47,10 @@ object CameraAlertEvaluator {
         isNavigating: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
         alertHistory: Map<String, SpeedCameraAlertHistoryEntry> = emptyMap(),
-        existingAlertLocations: List<GeoPoint> = emptyList()
+        existingAlertLocations: List<GeoPoint> = emptyList(),
+        alprCamerasEnabled: Boolean = true
     ): SpeedCameraAlertEvent? {
-        if (!speedCamerasEnabled && !redLightCamerasEnabled) return null
+        if (!speedCamerasEnabled && !redLightCamerasEnabled && !alprCamerasEnabled) return null
         val heading = travelHeadingDeg ?: return null
         val normalizedHeading = normalizeDegrees(heading)
         val speed = speedMps ?: 0.0
@@ -61,16 +62,18 @@ object CameraAlertEvaluator {
 
         val speedCandidates = mutableListOf<Pair<SpeedCamera, Double>>()
         val redLightCandidates = mutableListOf<Pair<SpeedCamera, Double>>()
+        val alprCandidates = mutableListOf<Pair<SpeedCamera, Double>>()
         val checkedByKind = mutableMapOf<CameraKind, MutableList<GeoPoint>>()
         for (camera in cameras) {
             val kindEnabled = when (camera.kind) {
                 CameraKind.SPEED -> speedCamerasEnabled
                 CameraKind.RED_LIGHT -> redLightCamerasEnabled
+                CameraKind.ALPR -> alprCamerasEnabled
             }
             if (!kindEnabled) continue
 
             val maxDistance = when (camera.kind) {
-                CameraKind.SPEED -> speedMaxDistance
+                CameraKind.SPEED, CameraKind.ALPR -> speedMaxDistance
                 CameraKind.RED_LIGHT -> {
                     if (speed <= RED_LIGHT_MIN_SPEED_MPS) continue
                     RED_LIGHT_MAX_DISTANCE_METERS
@@ -101,15 +104,16 @@ object CameraAlertEvaluator {
                 )
             ) continue
 
-            if (camera.kind == CameraKind.SPEED) {
-                speedCandidates.add(camera to distance)
-            } else {
-                redLightCandidates.add(camera to distance)
+            when (camera.kind) {
+                CameraKind.SPEED -> speedCandidates.add(camera to distance)
+                CameraKind.RED_LIGHT -> redLightCandidates.add(camera to distance)
+                CameraKind.ALPR -> alprCandidates.add(camera to distance)
             }
         }
 
         val bestSpeed = speedCandidates.minByOrNull { it.second }
         val bestRedLight = redLightCandidates.minByOrNull { it.second }
+        val bestAlpr = alprCandidates.minByOrNull { it.second }
 
         if (bestSpeed != null) {
             val speedCamera = bestSpeed.first
@@ -148,6 +152,9 @@ object CameraAlertEvaluator {
         if (bestRedLight != null) {
             return SpeedCameraAlertEvent(bestRedLight.first, bestRedLight.second)
         }
+        if (bestAlpr != null) {
+            return SpeedCameraAlertEvent(bestAlpr.first, bestAlpr.second)
+        }
         return null
     }
 
@@ -185,9 +192,30 @@ object CameraAlertEvaluator {
 
     fun buildVoiceCallout(camera: SpeedCamera): String = when (camera.kind) {
         CameraKind.RED_LIGHT -> "Red-light camera ahead"
+        CameraKind.ALPR -> "License plate reader ahead"
         CameraKind.SPEED -> camera.maxSpeedMph?.let { mph ->
             "Speed camera ahead, $mph miles per hour"
         } ?: "Speed camera ahead"
+    }
+
+    /** Short distance banner text used by phone and Android Auto warnings. */
+    fun buildBannerMessage(event: SpeedCameraAlertEvent): String {
+        val name = if (event.combinedCallout && event.coincidentRedLightCamera != null) {
+            "Speed and red-light cameras"
+        } else {
+            when (event.camera.kind) {
+                CameraKind.SPEED -> "Speed camera"
+                CameraKind.RED_LIGHT -> "Red-light camera"
+                CameraKind.ALPR -> event.camera.operatorName?.let { "$it plate reader" } ?: "License plate reader"
+            }
+        }
+        val feet = event.distanceMeters * 3.28084
+        val distance = if (feet < 1000.0) {
+            "${feet.toInt().coerceAtLeast(10)} ft"
+        } else {
+            String.format(java.util.Locale.US, "%.1f mi", event.distanceMeters / 1609.344)
+        }
+        return "$name ahead, $distance"
     }
 
     fun buildVoiceCallout(event: SpeedCameraAlertEvent): String =

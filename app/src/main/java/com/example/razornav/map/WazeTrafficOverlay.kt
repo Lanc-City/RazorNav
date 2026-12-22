@@ -27,17 +27,7 @@ class WazeTrafficOverlay {
     }
 
     fun installOrUpdate(style: Style) {
-        val features = jams
-            .filter { it.level > 0 && it.points.size >= 2 }
-            .map { jam ->
-                val points = jam.points.map {
-                    Point.fromLngLat(it.longitude, it.latitude)
-                }
-                Feature.fromGeometry(LineString.fromLngLats(points)).apply {
-                    addStringProperty(PROP_ID, jam.id)
-                    addNumberProperty(PROP_LEVEL, jam.level)
-                }
-            }
+        val features = buildTrafficFeatures(jams)
         val collection = FeatureCollection.fromFeatures(features)
         val existingSource = style.getSourceAs<GeoJsonSource>(SOURCE_ID)
         if (existingSource != null) {
@@ -46,12 +36,13 @@ class WazeTrafficOverlay {
             style.addSource(GeoJsonSource(SOURCE_ID, collection))
         }
 
-        val colorExpression = Expression.match(
-            Expression.get(PROP_LEVEL),
-            Expression.literal(COLOR_LOW),
-            Expression.stop(3, COLOR_MEDIUM),
-            Expression.stop(4, COLOR_HIGH),
-            Expression.stop(5, COLOR_HIGH)
+        // The hex string is stored directly on every feature, so the layer can
+        // never fall back to black if a level value is missing or unexpected.
+        val colorExpression = Expression.toColor(
+            Expression.coalesce(
+                Expression.get(PROP_COLOR),
+                Expression.literal(RouteTrafficColors.AMBER_HEX)
+            )
         )
         val existingLayer = style.getLayerAs<LineLayer>(LAYER_ID)
         if (existingLayer != null) {
@@ -103,14 +94,31 @@ class WazeTrafficOverlay {
     companion object {
         const val SOURCE_ID = "razornav-waze-traffic-source"
         const val LAYER_ID = "razornav-waze-traffic-layer"
+        const val PROP_COLOR = "color"
         private const val ROUTE_CASING_LAYER_ID = "razornav-route-casing-layer"
         private const val ROUTE_LAYER_ID = "razornav-route-layer"
         private const val PROP_ID = "id"
         private const val PROP_LEVEL = "level"
-        private val COLOR_LOW = "#F59E0B".toColorIntCompat()
-        private val COLOR_MEDIUM = "#F97316".toColorIntCompat()
-        private val COLOR_HIGH = "#DC2626".toColorIntCompat()
+
+        fun colorHexForLevel(level: Int): String? = when {
+            level <= 0 -> null
+            level <= 2 -> RouteTrafficColors.AMBER_HEX
+            level == 3 -> RouteTrafficColors.ORANGE_HEX
+            else -> RouteTrafficColors.RED_HEX
+        }
+
+        fun buildTrafficFeatures(jams: List<WazeTrafficJam>): List<Feature> = jams
+            .filter { it.level > 0 && it.points.size >= 2 }
+            .mapNotNull { jam ->
+                val colorHex = colorHexForLevel(jam.level) ?: return@mapNotNull null
+                val points = jam.points.map {
+                    Point.fromLngLat(it.longitude, it.latitude)
+                }
+                Feature.fromGeometry(LineString.fromLngLats(points)).apply {
+                    addStringProperty(PROP_ID, jam.id)
+                    addNumberProperty(PROP_LEVEL, RouteTrafficColors.normalizedLevel(jam.level))
+                    addStringProperty(PROP_COLOR, colorHex)
+                }
+            }
     }
 }
-
-private fun String.toColorIntCompat(): Int = android.graphics.Color.parseColor(this)

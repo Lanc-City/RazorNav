@@ -605,18 +605,31 @@ class PhoneSettingsActivity : ComponentActivity() {
                     render()
                 }
 
-                val anyCameraAlertsEnabled = speedCamerasEnabled || redLightCamerasEnabled
+                val alprCamerasEnabled = settingsManager.alprCamerasEnabled
+                addSwitchRow(
+                    container = container,
+                    title = "License plate readers (DeFlock)",
+                    subtitle = "Show DeFlock ALPR cameras on the map and warn ahead. OpenStreetMap data only.",
+                    checked = alprCamerasEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.alprCamerasEnabled = enabled
+                    render()
+                }
+
+                val anyCameraAlertsEnabled = speedCamerasEnabled || redLightCamerasEnabled || alprCamerasEnabled
                 val speedCameraVoiceEnabled = settingsManager.speedCameraVoiceEnabled
                 addSwitchRow(
                     container = container,
                     title = "Speed camera voice alerts",
-                    subtitle = "Speak a warning when approaching a speed camera.",
+                    subtitle = "Speak a warning when approaching a camera.",
                     checked = speedCameraVoiceEnabled && anyCameraAlertsEnabled,
                     enabled = anyCameraAlertsEnabled,
                     query = query,
                     showAll = showAll
                 ) { enabled ->
-                    if (settingsManager.speedCamerasEnabled || settingsManager.redLightCamerasEnabled) {
+                    if (settingsManager.speedCamerasEnabled || settingsManager.redLightCamerasEnabled || settingsManager.alprCamerasEnabled) {
                         settingsManager.speedCameraVoiceEnabled = enabled
                     }
                     render()
@@ -735,16 +748,45 @@ class PhoneSettingsActivity : ComponentActivity() {
             }
 
             "alerts" -> {
-                val liveEnabled = settingsManager.isLiveWazeReportsEnabled
+                val openDataOnly = settingsManager.isOpenDataOnlyEnabled
+                addSwitchRow(
+                    container = container,
+                    title = "Use without Google",
+                    subtitle = "Skip Google-backed services. Use OpenFreeMap, Overpass and DeFlock only.",
+                    checked = openDataOnly,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.isOpenDataOnlyEnabled = enabled
+                    render()
+                }
+
+                addSwitchRow(
+                    container = container,
+                    title = "License plate readers (DeFlock)",
+                    subtitle = "Show DeFlock ALPR cameras on the map and warn ahead. OpenStreetMap data only.",
+                    checked = settingsManager.alprCamerasEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.alprCamerasEnabled = enabled
+                    render()
+                }
+
+                val wazeAllowed = !openDataOnly
+                val liveEnabled = settingsManager.isLiveWazeReportsEnabled && wazeAllowed
                 addSwitchRow(
                     container = container,
                     title = "Live Waze reports",
-                    subtitle = if (liveEnabled) {
+                    subtitle = if (!wazeAllowed) {
+                        "Off while Use without Google is on. No Waze requests are sent."
+                    } else if (liveEnabled) {
                         "Anonymous Waze road alerts and cameras. Off stops all Waze network requests."
                     } else {
                         "Off. No Waze network requests are sent."
                     },
                     checked = liveEnabled,
+                    enabled = wazeAllowed,
                     query = query,
                     showAll = showAll
                 ) { enabled ->
@@ -762,6 +804,23 @@ class PhoneSettingsActivity : ComponentActivity() {
                     showAll = showAll
                 ) { enabled ->
                     settingsManager.isWazeTrafficEnabled = enabled
+                    render()
+                }
+
+                addSwitchRow(
+                    container = container,
+                    title = "Route traffic colors",
+                    subtitle = if (liveEnabled) {
+                        "Color matching route segments from live Waze traffic."
+                    } else {
+                        "Needs Live Waze reports. Route stays solid."
+                    },
+                    checked = settingsManager.isRouteTrafficColorsEnabled,
+                    enabled = liveEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.isRouteTrafficColorsEnabled = enabled
                     render()
                 }
 

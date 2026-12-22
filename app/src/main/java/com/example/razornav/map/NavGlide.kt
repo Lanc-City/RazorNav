@@ -234,3 +234,70 @@ class NavGlide {
         const val BEARING_SMOOTH_RATE = 8.0
     }
 }
+
+/**
+ * Keeps the last GPS heading that was backed by real forward motion. At low
+ * speed the puck and the driving camera use this heading instead of noisy
+ * stationary GPS bearings that can flip 180 degrees at a red light.
+ */
+class TrustedHeadingTracker(initialHeadingDeg: Double = 0.0) {
+    var lastTrustedHeadingDeg: Double = normalizeHeading(initialHeadingDeg)
+        private set
+
+    private var hasTrustedHeading: Boolean = false
+
+    fun seed(initialHeadingDeg: Double) {
+        lastTrustedHeadingDeg = normalizeHeading(initialHeadingDeg)
+        hasTrustedHeading = true
+    }
+
+    fun reset(initialHeadingDeg: Double = 0.0) {
+        lastTrustedHeadingDeg = normalizeHeading(initialHeadingDeg)
+        hasTrustedHeading = false
+    }
+
+    /**
+     * Updates the trusted heading only when speed is at least 2.2 m/s and
+     * the GPS fix has a valid bearing. Below that speed it returns the last
+     * trusted heading.
+     */
+    fun resolveHeading(
+        speedMps: Float,
+        gpsBearing: Float?,
+        fallbackBearingDeg: Double
+    ): Double {
+        val validBearing = gpsBearing != null &&
+            !gpsBearing.isNaN() &&
+            gpsBearing >= 0f
+        if (speedMps >= MIN_TRUSTED_HEADING_SPEED_MPS && validBearing) {
+            lastTrustedHeadingDeg = normalizeHeading(gpsBearing!!.toDouble())
+            hasTrustedHeading = true
+            return lastTrustedHeadingDeg
+        }
+        if (speedMps < MIN_TRUSTED_HEADING_SPEED_MPS && hasTrustedHeading) {
+            return lastTrustedHeadingDeg
+        }
+        return if (hasTrustedHeading) {
+            lastTrustedHeadingDeg
+        } else {
+            normalizeHeading(fallbackBearingDeg)
+        }
+    }
+
+    /** Keeps a smoothed pose heading on the trusted heading while creeping. */
+    fun headingForSpeed(speedMps: Float, proposedBearingDeg: Double): Double {
+        if (speedMps < MIN_TRUSTED_HEADING_SPEED_MPS && hasTrustedHeading) {
+            return lastTrustedHeadingDeg
+        }
+        return normalizeHeading(proposedBearingDeg)
+    }
+
+    companion object {
+        const val MIN_TRUSTED_HEADING_SPEED_MPS = 2.2f
+
+        fun normalizeHeading(deg: Double): Double {
+            val mod = deg % 360.0
+            return if (mod < 0.0) mod + 360.0 else mod
+        }
+    }
+}

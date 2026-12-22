@@ -51,12 +51,16 @@ import com.example.razornav.map.LaneArrowRenderer
 import com.example.razornav.map.MapLibreCarMapEngine
 import com.example.razornav.map.ParkedCarPin
 import com.example.razornav.map.ParkedCarTracker
+import com.example.razornav.map.StreetCalloutText
 import com.example.razornav.map.StreetNameFormatter
 import com.example.razornav.map.TrafficSeverity
 import com.example.razornav.map.TrafficSlowdownMark
 import com.example.razornav.map.TurnBannerStepSelector
+import com.example.razornav.map.TurnCallout
 import com.example.razornav.map.WeatherEffectView
+import com.example.razornav.routing.CameraDiskCache
 import com.example.razornav.routing.CameraKind
+import com.example.razornav.routing.DeFlockCameras
 import com.example.razornav.routing.GeoPoint
 import com.example.razornav.routing.HazardKind
 import com.example.razornav.routing.JunctionCloseUpState
@@ -89,6 +93,8 @@ import com.example.razornav.routing.SpeedCameraAlertHistoryEntry
 import com.example.razornav.routing.CameraAlertEvaluator
 import com.example.razornav.routing.SpeedCameraDedup
 import com.example.razornav.routing.SpeedCameraGeo
+import com.example.razornav.routing.TrafficSignal
+import com.example.razornav.routing.TrafficSignalRepository
 import com.example.razornav.routing.OverpassCameraRepository
 import com.example.razornav.routing.WazeAlertCategory
 import com.example.razornav.routing.WazeAlertFilter
@@ -145,6 +151,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
 
     private var lastLocation: Location? = null
     private var currentSpeedLimitMph: Double? = null
+    private var roadEnvironmentSpeedLimitMph: Double? = null
     private val speedLimitResolver = SpeedLimitResolver()
     private var latestSpeedEdges: List<SpeedLimitEdge> = emptyList()
     private var nearbyHazards: List<NearbyHazard> = emptyList()
@@ -152,11 +159,19 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
     private var schoolRailAlertHistory: Map<String, Long> = emptyMap()
     private var lastParkedPin: ParkedCarPin? = null
     private val parkedCarTracker = ParkedCarTracker(carContext, settingsManager)
-    private var nearbySpeedCameras: List<SpeedCamera> = emptyList()
+    private val roadCameraDiskCache = CameraDiskCache(carContext.applicationContext)
+    private val trafficSignalRepository = TrafficSignalRepository(carContext.applicationContext)
+    private var nearbyTrafficSignals: List<TrafficSignal> = emptyList()
+    private var trafficSignalFetchJob: Job? = null
+    private var lastTrafficSignalLookupPoint: GeoPoint? = null
+    private var lastTrafficSignalLookupTimeMs: Long = 0L
+    private var nearbySpeedCameras: List<SpeedCamera> = SpeedCameraDedup.dedupe(roadCameraDiskCache.load())
     private var speedCameraAlertHistory: Map<String, SpeedCameraAlertHistoryEntry> = emptyMap()
     private var speedCameraFetchJob: Job? = null
     private var camerasActive: Boolean =
-        settingsManager.speedCamerasEnabled || settingsManager.redLightCamerasEnabled
+        settingsManager.speedCamerasEnabled ||
+            settingsManager.redLightCamerasEnabled ||
+            settingsManager.alprCamerasEnabled
     private var lastSpeedCameraLookupPoint: GeoPoint? = null
     private var lastSpeedCameraLookupTimeMs: Long = 0L
     private var activeRouteSignals: List<GeoPoint> = emptyList()
@@ -182,6 +197,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
     private val settingsChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         syncMapStyleSettings()
         mapEngine.setIntersectionIconsEnabled(settingsManager.intersectionIconsEnabled)
+        mapEngine.setTrafficSignalsEnabled(settingsManager.isTrafficSignalsEnabled)
         mapEngine.setIntersectionControls(nearbyRoadFeatures.intersectionControls())
         mapEngine.setSpeedAlertThresholdMph(settingsManager.speedAlertThresholdMph)
         alertEngine.resetCooldowns()
@@ -199,6 +215,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
 
     private var activeDestination: PlaceCandidate? = null
     private var activeRouteWaypoints: List<GeoPoint> = emptyList()
+    private var calloutTurns: List<TurnCallout> = emptyList()
     private var activeRoutePlan: RoutePlan? = null
     private var activeDestinationTitle: String? = null
     private var currentStepIndex: Int = 0
@@ -226,6 +243,8 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         mapEngine.setDarkModeLightsEnabled(settingsManager.isDarkModeLightsEnabled)
         mapEngine.setBuildings3DEnabled(settingsManager.isBuildings3DEnabled)
         mapEngine.setWazePuckOnCarEnabled(settingsManager.isWazePuckOnAndroidAutoEnabled)
+        mapEngine.setRouteTrafficColorsEnabled(settingsManager.isRouteTrafficColorsEnabled)
+        mapEngine.setSpeedAlertEnabled(settingsManager.isSpeedAlertEnabled)
     }
 
     private fun bindSurfaceOverlayCallbacks() {
@@ -243,7 +262,9 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
 
     private fun resolveEffectiveSpeedLimitMph(): Double? {
         val direct = currentSpeedLimitMph
-        return if (direct != null && direct > 0.0) direct else null
+        if (direct != null && direct > 0.0) return direct
+        val fallback = roadEnvironmentSpeedLimitMph
+        return if (fallback != null && fallback > 0.0) fallback else null
     }
 
     private fun updateSpeedLimitForLocation(loc: Location, point: GeoPoint) {
@@ -367,6 +388,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
             val point = GeoPoint(loc.latitude, loc.longitude)
             maybeRefreshRoadEnvironment(point)
             maybeRefreshWeather(point)
+            maybeRefreshTrafficSignals(point)
             updateSpeedLimitForLocation(loc, point)
             val effectiveLimit = resolveEffectiveSpeedLimitMph()
             mapEngine.updateSpeedTelemetry(
@@ -415,6 +437,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
             syncSpeedCameras()
             refreshWazeViewport()
             mapEngine.setIntersectionIconsEnabled(settingsManager.intersectionIconsEnabled)
+        mapEngine.setTrafficSignalsEnabled(settingsManager.isTrafficSignalsEnabled)
             mapEngine.setIntersectionControls(nearbyRoadFeatures.intersectionControls())
             syncParkedCarPin()
             activeSlowdownMark?.let { mark ->
@@ -505,7 +528,15 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                 wazeAlertPoller.updateRoute(activeRouteWaypoints)
                 refreshWazeViewport()
                 mapEngine.setIntersectionIconsEnabled(settingsManager.intersectionIconsEnabled)
+        mapEngine.setTrafficSignalsEnabled(settingsManager.isTrafficSignalsEnabled)
                 mapEngine.setIntersectionControls(nearbyRoadFeatures.intersectionControls())
+                if (nearbyTrafficSignals.isEmpty()) {
+                    nearbyTrafficSignals = trafficSignalRepository.cached()
+                }
+                mapEngine.setTrafficSignals(nearbyTrafficSignals.map { it.location })
+                lastLocation?.let { loc ->
+                    maybeRefreshTrafficSignals(GeoPoint(loc.latitude, loc.longitude))
+                }
                 syncSavedMarkers()
                 syncParkedCarPin()
                 invalidate()
@@ -601,16 +632,20 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
     private fun osmCameraKindEnabled(kind: CameraKind): Boolean = when (kind) {
         CameraKind.SPEED -> settingsManager.speedCamerasEnabled
         CameraKind.RED_LIGHT -> settingsManager.redLightCamerasEnabled
+        CameraKind.ALPR -> settingsManager.alprCamerasEnabled
     }
 
     private fun wazeCameraKindEnabled(kind: CameraKind): Boolean =
-        settingsManager.isLiveWazeReportsEnabled && when (kind) {
+        settingsManager.isWazeLiveActive && when (kind) {
             CameraKind.SPEED -> settingsManager.isWazeSpeedCamerasEnabled
             CameraKind.RED_LIGHT -> settingsManager.isWazeRedLightCamerasEnabled
+            CameraKind.ALPR -> false
         }
 
     private fun anyOsmCameraAlertsEnabled(): Boolean =
-        settingsManager.speedCamerasEnabled || settingsManager.redLightCamerasEnabled
+        settingsManager.speedCamerasEnabled ||
+            settingsManager.redLightCamerasEnabled ||
+            settingsManager.alprCamerasEnabled
 
     private fun anyCameraAlertsEnabled(): Boolean =
         anyOsmCameraAlertsEnabled() ||
@@ -687,7 +722,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
 
     private fun syncWazeMapAlerts() {
         val mapLibreEngine = mapEngine as? MapLibreCarMapEngine ?: return
-        if (!settingsManager.isLiveWazeReportsEnabled) {
+        if (!settingsManager.isWazeLiveActive) {
             mapLibreEngine.clearWazeAlerts()
             return
         }
@@ -702,7 +737,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
 
     private fun syncWazeTraffic() {
         val mapLibreEngine = mapEngine as? MapLibreCarMapEngine ?: return
-        if (!settingsManager.isLiveWazeReportsEnabled || !settingsManager.isWazeTrafficEnabled) {
+        if (!settingsManager.isWazeLiveActive || !settingsManager.isWazeTrafficEnabled) {
             mapLibreEngine.clearWazeTraffic()
             return
         }
@@ -710,7 +745,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
     }
 
     private fun evaluateWazeAlerts(currentLoc: Location) {
-        if (!settingsManager.isLiveWazeReportsEnabled || wazeAlerts.isEmpty()) return
+        if (!settingsManager.isWazeLiveActive || wazeAlerts.isEmpty()) return
         val now = System.currentTimeMillis()
         wazeAlertHistory = wazeAlertHistory.filterValues {
             now - it < WazeAlertFilter.WARNING_COOLDOWN_MS
@@ -783,6 +818,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
             )
             withContext(Dispatchers.Main.immediate) {
                 latestSpeedEdges = snapshot.speedEdges
+                roadEnvironmentSpeedLimitMph = snapshot.speedLimitMph
                 (mapEngine as? MapLibreCarMapEngine)?.updateCurrentStreet(snapshot.currentStreetName)
                 lastLocation?.let { loc ->
                     updateSpeedLimitForLocation(
@@ -900,13 +936,15 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         if (!anyRoadFeaturesEnabled() || waypoints.size < 2) return
         speedCameraFetchJob?.cancel()
         speedCameraFetchJob = screenScope.launch {
-            val snapshot = withContext(Dispatchers.IO) {
-                speedCameraProvider.fetchFeaturesForRoute(waypoints)
+            val (snapshot, deFlock) = withContext(Dispatchers.IO) {
+                val features = speedCameraProvider.fetchFeaturesForRoute(waypoints)
+                val plateReaders = DeFlockCameras.fetchAlongRoute(waypoints).orEmpty()
+                features to plateReaders
             }
             if (requestId != routeRequestGeneration || !anyRoadFeaturesEnabled()) {
                 return@launch
             }
-            applyRoadFeatures(snapshot)
+            applyRoadFeatures(snapshot, deFlock)
         }
     }
 
@@ -914,18 +952,23 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         if (!anyRoadFeaturesEnabled()) return
         speedCameraFetchJob?.cancel()
         speedCameraFetchJob = screenScope.launch {
-            val snapshot = withContext(Dispatchers.IO) {
-                speedCameraProvider.fetchFeaturesNear(point)
+            val (snapshot, deFlock) = withContext(Dispatchers.IO) {
+                val features = speedCameraProvider.fetchFeaturesNear(point)
+                val plateReaders = DeFlockCameras.fetchNear(point).orEmpty()
+                features to plateReaders
             }
             if (requestId != routeRequestGeneration ||
                 activeRoutePlan != null ||
                 !anyRoadFeaturesEnabled()
             ) return@launch
-            applyRoadFeatures(snapshot)
+            applyRoadFeatures(snapshot, deFlock)
         }
     }
 
-    private fun applyRoadFeatures(snapshot: RoadFeatureSnapshot) {
+    private fun applyRoadFeatures(
+        snapshot: RoadFeatureSnapshot,
+        deFlockCameras: List<SpeedCamera> = emptyList()
+    ) {
         val mapLibreEngine = mapEngine as? MapLibreCarMapEngine ?: return
         nearbyRoadFeatures = snapshot
         val loc = lastLocation
@@ -951,9 +994,14 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         }
         mapLibreEngine.updateMapHazards(visibleMapHazards())
         mapLibreEngine.setIntersectionIconsEnabled(settingsManager.intersectionIconsEnabled)
+        mapLibreEngine.setTrafficSignalsEnabled(settingsManager.isTrafficSignalsEnabled)
         mapLibreEngine.setIntersectionControls(snapshot.intersectionControls())
-        nearbySpeedCameras = SpeedCameraDedup.dedupe(
+        val mergedCameras = roadCameraDiskCache.merge(
             snapshot.speedCameras(),
+            deFlockCameras
+        )
+        nearbySpeedCameras = SpeedCameraDedup.dedupe(
+            mergedCameras,
             nearbyHazards.map { it.location }
         )
         recomputeWazeSpeedCameras()
@@ -965,6 +1013,47 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
             settingsManager.isSchoolZoneAlertEnabled ||
             settingsManager.isRailroadAlertEnabled ||
             settingsManager.intersectionIconsEnabled
+
+    private fun maybeRefreshTrafficSignals(point: GeoPoint) {
+        if (!settingsManager.isTrafficSignalsEnabled || activeRoutePlan != null || isRerouting) return
+        if (trafficSignalFetchJob?.isActive == true) return
+        val now = System.currentTimeMillis()
+        val lastPoint = lastTrafficSignalLookupPoint
+        val movedMeters = if (lastPoint != null) {
+            SpeedCameraGeo.distanceMeters(lastPoint, point)
+        } else {
+            Double.MAX_VALUE
+        }
+        if (lastPoint != null && now - lastTrafficSignalLookupTimeMs < 10_000L && movedMeters < 150.0) {
+            return
+        }
+        lastTrafficSignalLookupPoint = point
+        lastTrafficSignalLookupTimeMs = now
+        val requestId = routeRequestGeneration
+        trafficSignalFetchJob = screenScope.launch {
+            val signals = withContext(Dispatchers.IO) {
+                trafficSignalRepository.refreshNear(point)
+            }
+            if (requestId != routeRequestGeneration || activeRoutePlan != null) return@launch
+            nearbyTrafficSignals = signals
+            mapEngine.setTrafficSignalsEnabled(settingsManager.isTrafficSignalsEnabled)
+            mapEngine.setTrafficSignals(signals.map { it.location })
+        }
+    }
+
+    private fun refreshTrafficSignalsForRoute(waypoints: List<GeoPoint>, requestId: Long) {
+        if (!settingsManager.isTrafficSignalsEnabled || waypoints.size < 2) return
+        trafficSignalFetchJob?.cancel()
+        trafficSignalFetchJob = screenScope.launch {
+            val signals = withContext(Dispatchers.IO) {
+                trafficSignalRepository.refreshAlongRoute(waypoints)
+            }
+            if (requestId != routeRequestGeneration) return@launch
+            nearbyTrafficSignals = signals
+            mapEngine.setTrafficSignalsEnabled(settingsManager.isTrafficSignalsEnabled)
+            mapEngine.setTrafficSignals(signals.map { it.location })
+        }
+    }
 
     private fun maybeRefreshSpeedCameras(point: GeoPoint) {
         if (!anyRoadFeaturesEnabled() || activeRoutePlan != null || isRerouting) return
@@ -1013,12 +1102,19 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
             isNavigating = activeRoutePlan != null,
             nowMs = now,
             alertHistory = speedCameraAlertHistory,
-            existingAlertLocations = nearbyHazards.map { it.location }
+            existingAlertLocations = nearbyHazards.map { it.location },
+            alprCamerasEnabled = settingsManager.alprCamerasEnabled
         ) ?: return
         speedCameraAlertHistory = CameraAlertEvaluator.recordAlert(
             speedCameraAlertHistory,
             event,
             now
+        )
+        // Android Auto distance/warning banner.
+        alertEngine.triggerAlert(
+            type = AlertType.ROAD_ALERT,
+            message = CameraAlertEvaluator.buildBannerMessage(event),
+            playChime = false
         )
         CameraAlertEvaluator.buildVoiceCallout(
             event = event,
@@ -1352,6 +1448,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                 activeRoutePlan = plan
                 activeDestinationTitle = candidate.title
                 activeRouteWaypoints = plan.waypoints
+                calloutTurns = StreetCalloutText.buildTurnCallouts(plan.waypoints, plan.steps)
                 if (!isReroute) {
                     activeRouteSignals = emptyList()
                     mapEngine.setIntersectionControls(emptyList())
@@ -1362,6 +1459,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                 mapEngine.setRoute(plan.waypoints)
                 wazeAlertPoller.updateRoute(plan.waypoints)
                 refreshSpeedCamerasForRoute(plan.waypoints, requestId)
+                refreshTrafficSignalsForRoute(plan.waypoints, requestId)
                 syncManeuverApproachTelemetry(lastLocation, plan)
                 setJunctionCloseUpState(JunctionCloseUpState())
                 updateJunctionCloseUpState(lastLocation)
@@ -1392,10 +1490,12 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                         distanceMeters = 0.0,
                         durationSeconds = 0.0
                     )
+                    calloutTurns = emptyList()
                     laneGuidanceState = LaneGuidanceState()
                     mapEngine.setRoute(fallbackWps)
                     wazeAlertPoller.updateRoute(fallbackWps)
                     refreshSpeedCamerasForRoute(fallbackWps, requestId)
+                    refreshTrafficSignalsForRoute(fallbackWps, requestId)
                 }
                 updateJunctionCloseUpState(lastLocation)
                 invalidate()
@@ -1414,6 +1514,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         activeRoutePlan = null
         activeDestinationTitle = null
         activeRouteWaypoints = emptyList()
+        calloutTurns = emptyList()
         activeRouteSignals = emptyList()
         nearbyHazards = emptyList()
         nearbyRoadFeatures = RoadFeatureSnapshot()
@@ -1439,18 +1540,25 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         wazeAlertHistory = emptyMap()
         speedLimitResolver.reset()
         currentSpeedLimitMph = null
+        roadEnvironmentSpeedLimitMph = null
         TurnNotificationController.stop(carContext)
         lastEnvironmentLookupPoint = null
         lastSpeedCameraLookupPoint = null
         lastSpeedCameraLookupTimeMs = 0L
         speedCameraFetchJob?.cancel()
         speedCameraFetchJob = null
+        trafficSignalFetchJob?.cancel()
+        trafficSignalFetchJob = null
+        lastTrafficSignalLookupPoint = null
+        lastTrafficSignalLookupTimeMs = 0L
         speedCameraAlertHistory = emptyMap()
         nearbySpeedCameras = emptyList()
         syncSpeedCameras()
         lastLocation?.let { loc ->
-            maybeRefreshRoadEnvironment(GeoPoint(loc.latitude, loc.longitude))
-            refreshSpeedCamerasNear(GeoPoint(loc.latitude, loc.longitude), routeRequestGeneration)
+            val point = GeoPoint(loc.latitude, loc.longitude)
+            maybeRefreshRoadEnvironment(point)
+            refreshSpeedCamerasNear(point, routeRequestGeneration)
+            maybeRefreshTrafficSignals(point)
         }
         invalidate()
     }
@@ -1853,6 +1961,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                             carContext = carContext,
                             nearProvider = { currentGeoPoint() },
                             searchProvider = placeSearchProvider,
+                            useGoogleSearch = { !settingsManager.isOpenDataOnlyEnabled },
                             onPlaceSelected = { candidate ->
                                 routeToPlace(candidate)
                             },
@@ -1940,6 +2049,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                                 updateTurnNotification()
                             },
                             onRoadAlertSettingsChanged = {
+                                mapEngine.setRouteTrafficColorsEnabled(settingsManager.isRouteTrafficColorsEnabled)
                                 onWazeAlertSettingsChanged()
                             }
                         )
@@ -2066,6 +2176,12 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                 )
             )
 
+            val currentPoint = lastLocation?.let { GeoPoint(it.latitude, it.longitude) }
+            val upcomingCallout = StreetCalloutText.upcomingTurn(
+                turns = calloutTurns,
+                route = activeRoutePlan?.waypoints ?: activeRouteWaypoints,
+                current = currentPoint
+            )
             (mapEngine as? MapLibreCarMapEngine)?.updateTurnGuidance(
                 active = true,
                 instruction = bannerInstruction,
@@ -2074,7 +2190,9 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                 secondaryText = nextStepText?.let { "Then: $it" },
                 exitNumber = bannerStep?.sign?.exitNumber?.takeIf { it.isNotBlank() },
                 roundaboutExitCount = bannerRoundabout?.exitCount ?: 0,
-                lanes = if (bannerLaneGuidance.visible) bannerLaneGuidance.lanes else emptyList()
+                lanes = if (bannerLaneGuidance.visible) bannerLaneGuidance.lanes else emptyList(),
+                calloutLabel = upcomingCallout?.label,
+                calloutLocation = upcomingCallout?.location
             )
         } else {
             mapEngine.updateTripBanner(active = false)

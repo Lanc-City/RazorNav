@@ -427,16 +427,38 @@ object WazeAlertFilter {
     private fun normalizeDegrees(value: Double): Double = ((value % 360.0) + 360.0) % 360.0
 }
 
-/** Removes Waze camera reports that already match an OSM or DeFlock camera. */
+/**
+ * Removes Waze camera reports that already match an OSM or DeFlock camera.
+ * Tolerances match kite-maps: a speed camera (or a red-light camera beside a
+ * speed camera) is a duplicate within 60 m, red-light with red-light within
+ * 12 m, a latitude check of 0.001 degrees, and a bearing/magvar tolerance of
+ * 100 degrees when both sides carry a direction.
+ */
 object WazeCameraDeduplicator {
-    const val DEDUP_RADIUS_METERS = 35.0
-    const val BEARING_TOLERANCE_DEGREES = 60.0
+    const val DEDUP_RADIUS_METERS = 60.0
+    const val RED_LIGHT_DEDUP_RADIUS_METERS = 12.0
+    const val LATITUDE_TOLERANCE_DEGREES = 0.001
+    const val BEARING_TOLERANCE_DEGREES = 100.0
 
     fun isDuplicate(candidate: SpeedCamera, existing: SpeedCamera): Boolean {
-        if (candidate.kind != existing.kind) return false
-        if (SpeedCameraGeo.distanceMeters(candidate.location, existing.location) >
-            DEDUP_RADIUS_METERS
+        if (abs(candidate.location.latitude - existing.location.latitude) >=
+            LATITUDE_TOLERANCE_DEGREES
         ) return false
+        val distance = SpeedCameraGeo.distanceMeters(candidate.location, existing.location)
+        if (candidate.kind != existing.kind) {
+            // Kite: a red-light camera standing by a speed camera is its double;
+            // ALPR (DeFlock) stays a separate kind and never drops a Waze camera.
+            val speedAndRedLight =
+                (candidate.kind == CameraKind.SPEED && existing.kind == CameraKind.RED_LIGHT) ||
+                    (candidate.kind == CameraKind.RED_LIGHT && existing.kind == CameraKind.SPEED)
+            return speedAndRedLight && distance < DEDUP_RADIUS_METERS
+        }
+        val radius = if (candidate.kind == CameraKind.RED_LIGHT) {
+            RED_LIGHT_DEDUP_RADIUS_METERS
+        } else {
+            DEDUP_RADIUS_METERS
+        }
+        if (distance > radius) return false
         val candidateDirection = candidate.directionDegrees
         val existingDirection = existing.directionDegrees
         if (candidateDirection != null && existingDirection != null) {

@@ -24,6 +24,8 @@ import androidx.core.view.WindowInsetsCompat
 import com.example.razornav.data.SettingsManager
 import com.example.razornav.routing.GeoPoint
 import com.example.razornav.routing.ValhallaRouteProvider
+import com.example.razornav.routing.GooglePlaceSearchRouter
+import com.example.razornav.routing.GoogleWebSearch
 import com.example.razornav.routing.PhotonPlaceSearchProvider
 import com.example.razornav.routing.PlaceCandidate
 import com.example.razornav.routing.RoutePlan
@@ -91,6 +93,7 @@ class PhoneSearchActivity : ComponentActivity() {
 
     private val settingsManager by lazy { SettingsManager(applicationContext) }
     private val searchProvider = PhotonPlaceSearchProvider()
+    private val googleWebSearch = GoogleWebSearch()
     private val routeProvider = ValhallaRouteProvider()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -436,10 +439,16 @@ class PhoneSearchActivity : ComponentActivity() {
             if (!immediate) delay(250L)
             val near = origin
             val searchResult = withContext(Dispatchers.IO) {
-                searchProvider.searchPlaces(
+                GooglePlaceSearchRouter.searchPlaces(
+                    google = googleWebSearch,
+                    useGoogle = !settingsManager.isOpenDataOnlyEnabled && !isCategorySearch,
+                    autocomplete = !immediate,
                     query = trimmed,
                     near = near,
-                    restrictToLocalBox = isCategorySearch
+                    restrictToLocalBox = isCategorySearch,
+                    photonSearch = { q, point, localBox ->
+                        searchProvider.searchPlaces(q, point, localBox)
+                    }
                 )
             }
             searchResult

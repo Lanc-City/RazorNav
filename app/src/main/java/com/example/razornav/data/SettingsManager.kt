@@ -30,6 +30,27 @@ class SettingsManager(context: Context) {
         Context.MODE_PRIVATE
     )
 
+    private val welcomeStore = WelcomeStateStore(
+        read = { key, default -> prefs.getBoolean(key, default) },
+        write = { key, value -> prefs.edit { putBoolean(key, value) } }
+    )
+
+    /** First-run welcome screen completion. */
+    var isWelcomeCompleted: Boolean
+        get() = welcomeStore.completed
+        set(value) { welcomeStore.completed = value }
+
+    /** "Use without Google": skip Google-backed calls, keep OpenFreeMap/Overpass/DeFlock. */
+    var isOpenDataOnlyEnabled: Boolean
+        get() = welcomeStore.openDataOnly
+        set(value) {
+            welcomeStore.openDataOnly = value
+        }
+
+    fun completeWelcome(openDataOnly: Boolean, liveWazeReports: Boolean) {
+        welcomeStore.complete(openDataOnly, liveWazeReports)
+    }
+
     fun registerChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener) {
         prefs.registerOnSharedPreferenceChangeListener(listener)
     }
@@ -91,6 +112,11 @@ class SettingsManager(context: Context) {
         get() = prefs.getBoolean(KEY_BUILDINGS_3D_ENABLED, true)
         set(value) = prefs.edit { putBoolean(KEY_BUILDINGS_3D_ENABLED, value) }
 
+    /** Phone map 2D/3D button. 3D tilts the driving view; 2D sets pitch to 0°. */
+    var isPhoneMap3DEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PHONE_MAP_3D_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_PHONE_MAP_3D_ENABLED, value) }
+
     var isWazePuckOnAndroidAutoEnabled: Boolean
         get() = prefs.getBoolean(KEY_WAZE_PUCK_ON_ANDROID_AUTO, false)
         set(value) = prefs.edit { putBoolean(KEY_WAZE_PUCK_ON_ANDROID_AUTO, value) }
@@ -131,14 +157,28 @@ class SettingsManager(context: Context) {
         get() = prefs.getBoolean(KEY_RED_LIGHT_CAMERAS_ENABLED, true)
         set(value) = prefs.edit { putBoolean(KEY_RED_LIGHT_CAMERAS_ENABLED, value) }
 
+    /** DeFlock license-plate readers (ALPR) from OpenStreetMap/Overpass. */
+    var alprCamerasEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ALPR_CAMERAS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_ALPR_CAMERAS_ENABLED, value) }
+
     /** Master privacy switch. Off stops all Waze network requests. */
     var isLiveWazeReportsEnabled: Boolean
-        get() = prefs.getBoolean(KEY_LIVE_WAZE_REPORTS_ENABLED, true)
-        set(value) = prefs.edit { putBoolean(KEY_LIVE_WAZE_REPORTS_ENABLED, value) }
+        get() = welcomeStore.liveWazeReports
+        set(value) { welcomeStore.liveWazeReports = value }
+
+    /** True only when Waze is allowed: switch on and not in open-data-only mode. */
+    val isWazeLiveActive: Boolean
+        get() = isLiveWazeReportsEnabled && !isOpenDataOnlyEnabled
 
     var isWazeTrafficEnabled: Boolean
         get() = prefs.getBoolean(KEY_WAZE_TRAFFIC_ENABLED, true)
         set(value) = prefs.edit { putBoolean(KEY_WAZE_TRAFFIC_ENABLED, value) }
+
+    /** Colors matching route segments from live Waze traffic jams. */
+    var isRouteTrafficColorsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ROUTE_TRAFFIC_COLORS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_ROUTE_TRAFFIC_COLORS_ENABLED, value) }
 
     var isWazePoliceAlertsEnabled: Boolean
         get() = prefs.getBoolean(KEY_WAZE_POLICE_ALERTS_ENABLED, true)
@@ -175,11 +215,11 @@ class SettingsManager(context: Context) {
     fun hasAnyWazeCategoryEnabled(): Boolean = enabledWazeCategories().isNotEmpty()
 
     fun hasAnyWazeFeedEnabled(): Boolean =
-        isLiveWazeReportsEnabled &&
+        isWazeLiveActive &&
             (enabledWazeCategories().isNotEmpty() || isWazeTrafficEnabled)
 
     fun enabledWazeCategories(): Set<WazeAlertCategory> {
-        if (!isLiveWazeReportsEnabled) return emptySet()
+        if (!isLiveWazeReportsEnabled || isOpenDataOnlyEnabled) return emptySet()
         val enabled = mutableSetOf<WazeAlertCategory>()
         if (isWazePoliceAlertsEnabled) enabled.add(WazeAlertCategory.POLICE)
         if (isWazeCrashAlertsEnabled) enabled.add(WazeAlertCategory.CRASH)
@@ -344,6 +384,7 @@ class SettingsManager(context: Context) {
         private const val KEY_DARK_MODE_LIGHTS = "dark_mode_lights"
         private const val KEY_TRAFFIC_SIGNALS_ENABLED = "traffic_signals_enabled"
         private const val KEY_BUILDINGS_3D_ENABLED = "buildings_3d_enabled"
+        private const val KEY_PHONE_MAP_3D_ENABLED = "phone_map_3d_enabled"
         private const val KEY_WAZE_PUCK_ON_ANDROID_AUTO = "waze_puck_on_android_auto"
         private const val KEY_JUNCTION_CLOSE_UPS_ENABLED = "junction_close_ups_enabled"
         private const val KEY_LANE_GUIDANCE_ENABLED = "lane_guidance_enabled"
@@ -354,7 +395,7 @@ class SettingsManager(context: Context) {
         private const val KEY_SPEED_CAMERAS_ENABLED = "speed_cameras_enabled"
         private const val KEY_SPEED_CAMERA_VOICE_ENABLED = "speed_camera_voice_enabled"
         private const val KEY_RED_LIGHT_CAMERAS_ENABLED = "red_light_cameras_enabled"
-        private const val KEY_LIVE_WAZE_REPORTS_ENABLED = "live_waze_reports_enabled"
+        private const val KEY_ALPR_CAMERAS_ENABLED = "alpr_cameras_enabled"
         private const val KEY_WAZE_POLICE_ALERTS_ENABLED = "waze_police_alerts_enabled"
         private const val KEY_WAZE_CRASH_ALERTS_ENABLED = "waze_crash_alerts_enabled"
         private const val KEY_WAZE_HAZARD_ALERTS_ENABLED = "waze_hazard_alerts_enabled"
@@ -364,6 +405,7 @@ class SettingsManager(context: Context) {
         private const val KEY_WAZE_SPEED_CAMERAS_ENABLED = "waze_speed_cameras_enabled"
         private const val KEY_WAZE_RED_LIGHT_CAMERAS_ENABLED = "waze_red_light_cameras_enabled"
         private const val KEY_WAZE_TRAFFIC_ENABLED = "waze_traffic_enabled"
+        private const val KEY_ROUTE_TRAFFIC_COLORS_ENABLED = "route_traffic_colors_enabled"
         private const val KEY_SPEED_ALERT_ENABLED = "speed_alert_enabled"
         private const val KEY_SCHOOL_ZONE_ALERT_ENABLED = "school_zone_alert_enabled"
         private const val KEY_RAILROAD_ALERT_ENABLED = "railroad_alert_enabled"

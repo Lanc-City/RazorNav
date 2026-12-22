@@ -146,9 +146,17 @@ class PhoneNavigationActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         settingsManager = SettingsManager(applicationContext)
+        isMap3D = settingsManager.isPhoneMap3DEnabled
         engine = MapLibreCarMapEngine(
             context = applicationContext,
             styleUrl = MapLibreCarMapEngine.DARK_OSM_STYLE_URL
+        )
+        engine.setCameraViewMode(
+            if (isMap3D) {
+                MapLibreCarMapEngine.CameraViewMode.MODE_3D
+            } else {
+                MapLibreCarMapEngine.CameraViewMode.MODE_2D
+            }
         )
         engine.setPhoneThemeEnabled(true)
         engine.setPhoneMapOverlaysVisible(false)
@@ -201,17 +209,7 @@ class PhoneNavigationActivity : ComponentActivity() {
                 override fun onLocateClicked() = engine.recenter()
                 override fun onParkedClicked() = showParkedSheet()
                 override fun onWalkBackClicked() = startWalkBack()
-                override fun onMapModeToggled() {
-                    isMap3D = !isMap3D
-                    engine.setCameraViewMode(
-                        if (isMap3D) {
-                            MapLibreCarMapEngine.CameraViewMode.MODE_3D
-                        } else {
-                            MapLibreCarMapEngine.CameraViewMode.MODE_2D
-                        }
-                    )
-                    idleChrome.setMapMode(isMap3D)
-                }
+                override fun onMapModeToggled() = toggleMapMode()
             }
         )
         root.addView(
@@ -263,8 +261,10 @@ class PhoneNavigationActivity : ComponentActivity() {
             this,
             onCancel = { controller.clearRoute() },
             onCompass = { engine.snapNorthUp() },
-            onRecenter = { engine.recenter() }
+            onRecenter = { engine.recenter() },
+            onMapModeToggled = { toggleMapMode() }
         )
+        hud.setMapMode(isMap3D)
         root.addView(
             hud.view,
             FrameLayout.LayoutParams(
@@ -377,6 +377,20 @@ class PhoneNavigationActivity : ComponentActivity() {
             target.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
+    }
+
+    private fun toggleMapMode() {
+        isMap3D = !isMap3D
+        settingsManager.isPhoneMap3DEnabled = isMap3D
+        engine.setCameraViewMode(
+            if (isMap3D) {
+                MapLibreCarMapEngine.CameraViewMode.MODE_3D
+            } else {
+                MapLibreCarMapEngine.CameraViewMode.MODE_2D
+            }
+        )
+        idleChrome.setMapMode(isMap3D)
+        hud.setMapMode(isMap3D)
     }
 
     private fun applyNavigationMode(active: Boolean) {
@@ -1418,7 +1432,16 @@ class PhoneNavigationActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         controller.start()
+        isMap3D = settingsManager.isPhoneMap3DEnabled
+        engine.setCameraViewMode(
+            if (isMap3D) {
+                MapLibreCarMapEngine.CameraViewMode.MODE_3D
+            } else {
+                MapLibreCarMapEngine.CameraViewMode.MODE_2D
+            }
+        )
         idleChrome.setMapMode(isMap3D)
+        hud.setMapMode(isMap3D)
         idleChrome.setParkedCarAvailable(
             settingsManager.parkedCarPinEnabled && settingsManager.parkedLocation != null
         )

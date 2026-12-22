@@ -14,29 +14,32 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** The two OpenStreetMap camera types stored in the shared cache. */
+/** Camera kinds stored in the shared cache: OSM speed/red-light and DeFlock plate readers. */
 enum class CameraKind {
     SPEED,
-    RED_LIGHT
+    RED_LIGHT,
+    ALPR
 }
 
 /** Every OpenStreetMap road feature returned by the single combined query. */
 enum class RoadFeatureKind {
     SPEED_CAMERA,
     RED_LIGHT_CAMERA,
+    ALPR_CAMERA,
     SCHOOL,
     RAILROAD_CROSSING,
     STOP_SIGN,
     TRAFFIC_SIGNAL
 }
 
-/** A fixed speed camera or red-light camera from OpenStreetMap or the cache. */
+/** A fixed speed, red-light or DeFlock plate-reader camera from OpenStreetMap or the cache. */
 data class SpeedCamera(
     val id: String,
     val location: GeoPoint,
     val maxSpeedMph: Int? = null,
     val directionDegrees: Double? = null,
-    val kind: CameraKind = CameraKind.SPEED
+    val kind: CameraKind = CameraKind.SPEED,
+    val operatorName: String? = null
 ) {
     companion object {
         private val CARDINAL_DIRECTIONS = mapOf(
@@ -71,18 +74,7 @@ data class SpeedCamera(
         )
 
         /** Parses OSM maxspeed values the same way as the road environment provider. */
-        fun parseMaxSpeedMph(raw: String?): Int? {
-            val text = raw?.trim()?.lowercase(Locale.US) ?: return null
-            if (text.isEmpty()) return null
-            val numberMatch = Regex("""(\d+(?:\.\d+)?)""").find(text) ?: return null
-            val value = numberMatch.groupValues[1].toDoubleOrNull() ?: return null
-            val mph = if (text.contains("km/h") || text.contains("kph")) {
-                value * 0.621371
-            } else {
-                value
-            }
-            return if (mph in 5.0..130.0) mph.roundToInt() else null
-        }
+        fun parseMaxSpeedMph(raw: String?): Int? = SpeedLimitResolver.parseSpeedMph(raw)
 
         /** Parses numeric degree or cardinal OSM direction tags. */
         fun parseDirectionDegrees(raw: String?): Double? {
@@ -110,7 +102,8 @@ data class RoadFeature(
     val maxSpeedMph: Int? = null,
     val directionDegrees: Double? = null,
     val directionTag: String? = null,
-    val wayDirectionDegrees: Double? = null
+    val wayDirectionDegrees: Double? = null,
+    val operatorName: String? = null
 ) {
     fun toSpeedCamera(): SpeedCamera? = when (kind) {
         RoadFeatureKind.SPEED_CAMERA -> SpeedCamera(
@@ -127,20 +120,29 @@ data class RoadFeature(
             directionDegrees = directionDegrees,
             kind = CameraKind.RED_LIGHT
         )
+        RoadFeatureKind.ALPR_CAMERA -> SpeedCamera(
+            id = id,
+            location = location,
+            maxSpeedMph = null,
+            directionDegrees = null,
+            kind = CameraKind.ALPR,
+            operatorName = operatorName
+        )
         else -> null
     }
 
     companion object {
         fun fromCamera(camera: SpeedCamera): RoadFeature = RoadFeature(
             id = camera.id,
-            kind = if (camera.kind == CameraKind.SPEED) {
-                RoadFeatureKind.SPEED_CAMERA
-            } else {
-                RoadFeatureKind.RED_LIGHT_CAMERA
+            kind = when (camera.kind) {
+                CameraKind.SPEED -> RoadFeatureKind.SPEED_CAMERA
+                CameraKind.RED_LIGHT -> RoadFeatureKind.RED_LIGHT_CAMERA
+                CameraKind.ALPR -> RoadFeatureKind.ALPR_CAMERA
             },
             location = camera.location,
             maxSpeedMph = camera.maxSpeedMph,
-            directionDegrees = camera.directionDegrees
+            directionDegrees = camera.directionDegrees,
+            operatorName = camera.operatorName
         )
     }
 }
@@ -452,11 +454,13 @@ class OverpassCameraRepository(
     private fun dedupeCamerasInFeatures(features: List<RoadFeature>): List<RoadFeature> {
         val cameraFeatures = features.filter {
             it.kind == RoadFeatureKind.SPEED_CAMERA ||
-                it.kind == RoadFeatureKind.RED_LIGHT_CAMERA
+                it.kind == RoadFeatureKind.RED_LIGHT_CAMERA ||
+                it.kind == RoadFeatureKind.ALPR_CAMERA
         }
         val nonCameras = features.filter {
             it.kind != RoadFeatureKind.SPEED_CAMERA &&
-                it.kind != RoadFeatureKind.RED_LIGHT_CAMERA
+                it.kind != RoadFeatureKind.RED_LIGHT_CAMERA &&
+                it.kind != RoadFeatureKind.ALPR_CAMERA
         }
         val acceptedCameras = SpeedCameraDedup.dedupe(cameraFeatures.mapNotNull { it.toSpeedCamera() })
         return acceptedCameras.map { RoadFeature.fromCamera(it) } + nonCameras
@@ -753,6 +757,7 @@ class OverpassCameraRepository(
                     feature.directionDegrees?.let { put("direction_deg", it) }
                     feature.directionTag?.let { put("direction_tag", it) }
                     feature.wayDirectionDegrees?.let { put("way_direction_deg", it) }
+                    feature.operatorName?.let { put("operator", it) }
                 }
             )
         }
@@ -796,7 +801,8 @@ class OverpassCameraRepository(
                                 obj.optDouble("way_direction_deg")
                             } else {
                                 null
-                            }
+                            },
+                            operatorName = obj.optString("operator").takeIf { it.isNotBlank() }
                         )
                     )
                 }

@@ -154,9 +154,17 @@ class PhoneIdleChrome(
                 rightMargin = dp(12)
             }
         }
+        modeButton = PhoneUi.circleButton(context, "3D", sizeDp = 44, textSizeSp = 12f).apply {
+            contentDescription = "Toggle 2D or 3D map"
+            setOnClickListener { callbacks.onMapModeToggled() }
+        }
+        rightColumn.addView(modeButton)
         val locateButton = PhoneUi.circleButton(context, "◎", sizeDp = 44).apply {
             contentDescription = "Recenter map"
             setOnClickListener { callbacks.onLocateClicked() }
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+                topMargin = dp(10)
+            }
         }
         rightColumn.addView(locateButton)
         val parkedButton = PhoneUi.circleButton(context, "P", sizeDp = 44).apply {
@@ -167,14 +175,6 @@ class PhoneIdleChrome(
             }
         }
         rightColumn.addView(parkedButton)
-        modeButton = PhoneUi.circleButton(context, "3D", sizeDp = 44, textSizeSp = 12f).apply {
-            contentDescription = "Toggle 2D or 3D map"
-            setOnClickListener { callbacks.onMapModeToggled() }
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
-                topMargin = dp(10)
-            }
-        }
-        rightColumn.addView(modeButton)
         view.addView(rightColumn)
 
         setMapMode(true)
@@ -200,7 +200,8 @@ class PhoneNavigationHud(
     private val context: Context,
     private val onCancel: () -> Unit,
     private val onCompass: () -> Unit,
-    private val onRecenter: () -> Unit
+    private val onRecenter: () -> Unit,
+    private val onMapModeToggled: () -> Unit = {}
 ) {
     val view: FrameLayout = PhonePassThroughFrameLayout(context)
 
@@ -215,6 +216,7 @@ class PhoneNavigationHud(
     private lateinit var thenView: TextView
     private lateinit var infoPrimary: TextView
     private lateinit var infoSecondary: TextView
+    private lateinit var modeButton: TextView
     private val speedCluster = PhoneSpeedCluster(context)
 
     init {
@@ -375,6 +377,16 @@ class PhoneNavigationHud(
                 rightMargin = dp(10)
             }
         }
+        modeButton = PhoneUi.circleButton(
+            context,
+            "3D",
+            sizeDp = 42,
+            textSizeSp = 12f
+        ).apply {
+            contentDescription = "Toggle 2D or 3D map"
+            setOnClickListener { onMapModeToggled() }
+        }
+        sideColumn.addView(modeButton)
         val compassButton = PhoneUi.circleButton(
             context,
             "N",
@@ -384,6 +396,9 @@ class PhoneNavigationHud(
         ).apply {
             contentDescription = "Compass, north up"
             setOnClickListener { onCompass() }
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                topMargin = dp(8)
+            }
         }
         sideColumn.addView(compassButton)
         val recenterButton = PhoneUi.circleButton(
@@ -481,6 +496,11 @@ class PhoneNavigationHud(
         )
 
         view.visibility = View.GONE
+    }
+
+    fun setMapMode(is3D: Boolean) {
+        modeButton.text = if (is3D) "3D" else "2D"
+        PhoneUi.applyCircleStyle(modeButton, is3D)
     }
 
     fun render(state: PhoneHudState) {

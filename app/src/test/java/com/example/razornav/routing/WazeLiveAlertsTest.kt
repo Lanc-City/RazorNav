@@ -152,13 +152,42 @@ class WazeLiveAlertsTest {
         assertFalse("same point and bearing must be dropped", "waze_same" in ids)
         assertTrue("opposite bearing camera must stay", "waze_opposite" in ids)
         assertTrue("far camera must stay", "waze_far" in ids)
-        assertTrue("different camera kind must stay", "waze_red" in ids)
+        assertFalse("red-light beside a speed camera is its double (kite 60 m rule)", "waze_red" in ids)
         assertEquals(0, result.count { it.id == "waze_same" || it.id == "waze_same_copy" })
         val wazeOnly = WazeCameraDeduplicator.dedupeAgainstExisting(
             listOf(sameCamera, duplicateWaze),
             emptyList()
         )
         assertEquals(1, wazeOnly.size)
+    }
+
+    @Test
+    fun cameraDedup_matchesKiteTolerancesForRedLightAlprAndBearing() {
+        val origin = GeoPoint(40.0, -76.3)
+        val osmRed = SpeedCamera("osm_red", origin, directionDegrees = 0.0, kind = CameraKind.RED_LIGHT)
+        val wazeRedNear = SpeedCamera("waze_red_near", GeoPoint(40.00004, -76.3), kind = CameraKind.RED_LIGHT)
+        val wazeRedFar = SpeedCamera("waze_red_far", GeoPoint(40.00015, -76.3), kind = CameraKind.RED_LIGHT)
+        assertTrue(
+            "red-light within 12 m is a duplicate",
+            WazeCameraDeduplicator.isDuplicate(wazeRedNear, osmRed)
+        )
+        assertFalse(
+            "red-light 16 m away stays (12 m tolerance)",
+            WazeCameraDeduplicator.isDuplicate(wazeRedFar, osmRed)
+        )
+
+        // Bearing/magvar tolerance is 100 degrees in kite-maps.
+        val speed = SpeedCamera("speed", origin, directionDegrees = 10.0, kind = CameraKind.SPEED)
+        val magvar100 = SpeedCamera("waze_100", GeoPoint(40.00005, -76.3), directionDegrees = 110.0, kind = CameraKind.SPEED)
+        val magvar120 = SpeedCamera("waze_120", GeoPoint(40.00005, -76.3), directionDegrees = 130.0, kind = CameraKind.SPEED)
+        assertTrue(WazeCameraDeduplicator.isDuplicate(magvar100, speed))
+        assertFalse(WazeCameraDeduplicator.isDuplicate(magvar120, speed))
+
+        val alpr = SpeedCamera("deflock_1", GeoPoint(40.00005, -76.3), kind = CameraKind.ALPR)
+        val alprSame = SpeedCamera("deflock_2", GeoPoint(40.00008, -76.3), kind = CameraKind.ALPR)
+        val wazeSpeed = SpeedCamera("waze_speed", GeoPoint(40.00005, -76.3), kind = CameraKind.SPEED)
+        assertFalse("ALPR must not swallow Waze speed", WazeCameraDeduplicator.isDuplicate(wazeSpeed, alpr))
+        assertTrue("same ALPR within 60 m is a duplicate", WazeCameraDeduplicator.isDuplicate(alprSame, alpr))
     }
 
     @Test

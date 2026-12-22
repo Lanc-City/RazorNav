@@ -10,6 +10,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Looper
+import android.util.Log
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.car.app.navigation.model.Maneuver
@@ -21,12 +22,16 @@ import com.example.razornav.data.SettingsManager
 import com.example.razornav.map.MapLibreCarMapEngine
 import com.example.razornav.map.ParkedCarPin
 import com.example.razornav.map.ParkedCarTracker
+import com.example.razornav.map.StreetCalloutText
+import com.example.razornav.map.TurnCallout
 import com.example.razornav.map.StreetNameFormatter
 import com.example.razornav.map.TrafficSeverity
 import com.example.razornav.map.TrafficSlowdownMark
 import com.example.razornav.map.TurnBannerStepSelector
 import com.example.razornav.map.WeatherEffectView
+import com.example.razornav.routing.CameraDiskCache
 import com.example.razornav.routing.CameraKind
+import com.example.razornav.routing.DeFlockCameras
 import com.example.razornav.routing.GeoPoint
 import com.example.razornav.routing.HazardKind
 import com.example.razornav.routing.JunctionCloseUpState
@@ -56,6 +61,8 @@ import com.example.razornav.routing.SpeedCameraAlertHistoryEntry
 import com.example.razornav.routing.CameraAlertEvaluator
 import com.example.razornav.routing.SpeedCameraDedup
 import com.example.razornav.routing.SpeedCameraGeo
+import com.example.razornav.routing.TrafficSignal
+import com.example.razornav.routing.TrafficSignalRepository
 import com.example.razornav.routing.OverpassCameraRepository
 import com.example.razornav.routing.WazeAlertCategory
 import com.example.razornav.routing.WazeAlertFilter
@@ -110,7 +117,8 @@ data class PhoneHudState(
     val distanceRemainingText: String = "",
     val speedMph: Int = 0,
     val speedLimitMph: Int? = null,
-    val speedAlertThresholdMph: Int = SettingsManager.DEFAULT_SPEED_THRESHOLD_MPH
+    val speedAlertThresholdMph: Int = SettingsManager.DEFAULT_SPEED_THRESHOLD_MPH,
+    val speedAlertEnabled: Boolean = true
 )
 
 /**
@@ -127,6 +135,8 @@ class PhoneNavigationController(
     private val routeProvider: RouteProvider = ValhallaRouteProvider()
     private val roadEnvironmentProvider = RoadEnvironmentProvider()
     private val speedCameraProvider = OverpassCameraRepository(appContext)
+    private val roadCameraDiskCache = CameraDiskCache(appContext)
+    private val trafficSignalRepository = TrafficSignalRepository(appContext)
     private val streetNameResolver = PhoneStreetNameResolver()
     private val weatherProvider = WeatherProvider()
     private val alertEngine: AlertEngine = PhoneAlertEngine(appContext, settingsManager)
@@ -139,6 +149,7 @@ class PhoneNavigationController(
 
     private var lastLocation: Location? = null
     private var currentSpeedLimitMph: Double? = null
+    private var roadEnvironmentSpeedLimitMph: Double? = null
     private val speedLimitResolver = SpeedLimitResolver()
     private var latestSpeedEdges: List<SpeedLimitEdge> = emptyList()
     private var nearbyHazards: List<NearbyHazard> = emptyList()
@@ -146,12 +157,17 @@ class PhoneNavigationController(
     private var schoolRailAlertHistory: Map<String, Long> = emptyMap()
     private var lastParkedPin: ParkedCarPin? = null
     private val parkedCarTracker = ParkedCarTracker(appContext, settingsManager)
-    private var nearbySpeedCameras: List<SpeedCamera> = emptyList()
+    private var nearbySpeedCameras: List<SpeedCamera> = SpeedCameraDedup.dedupe(roadCameraDiskCache.load())
     private var speedCameraAlertHistory: Map<String, SpeedCameraAlertHistoryEntry> = emptyMap()
     private var speedCameraFetchJob: Job? = null
     private var camerasActive: Boolean = true
     private var lastSpeedCameraLookupPoint: GeoPoint? = null
     private var lastSpeedCameraLookupTimeMs: Long = 0L
+    private var nearbyTrafficSignals: List<TrafficSignal> = emptyList()
+    private var calloutTurns: List<TurnCallout> = emptyList()
+    private var trafficSignalFetchJob: Job? = null
+    private var lastTrafficSignalLookupPoint: GeoPoint? = null
+    private var lastTrafficSignalLookupTimeMs: Long = 0L
     private var activeRouteSignals: List<GeoPoint> = emptyList()
     private var activeSlowdownMark: TrafficSlowdownMark? = null
     private var wazeAlerts: List<WazeLiveAlert> = emptyList()
@@ -245,6 +261,7 @@ class PhoneNavigationController(
             parkedCarTracker.observeLocation(loc)
             syncParkedCarPin()
             maybeRefreshSpeedCameras(point)
+            maybeRefreshTrafficSignals(point)
             evaluateSpeedCameras(loc, speedMph)
             wazeAlertPoller.updatePosition(point)
             wazeAlertPoller.updateRoute(activeRouteWaypoints)
@@ -260,7 +277,9 @@ class PhoneNavigationController(
 
     init {
         camerasActive = settingsManager.speedCamerasEnabled ||
-            settingsManager.redLightCamerasEnabled
+            settingsManager.redLightCamerasEnabled ||
+            settingsManager.alprCamerasEnabled
+        nearbyTrafficSignals = trafficSignalRepository.cached()
         initTts()
     }
 
@@ -313,7 +332,16 @@ class PhoneNavigationController(
             engine.setRoute(activeRouteWaypoints)
         }
         engine.setIntersectionIconsEnabled(settingsManager.intersectionIconsEnabled)
+        engine.setTrafficSignalsEnabled(settingsManager.isTrafficSignalsEnabled)
         engine.setIntersectionControls(nearbyRoadFeatures.intersectionControls())
+        engine.setTrafficSignals(nearbyTrafficSignals.map { it.location })
+        Log.d(
+            "TrafficSignals",
+            "onMapAttached cached=${nearbyTrafficSignals.size} enabled=${settingsManager.isTrafficSignalsEnabled}"
+        )
+        lastLocation?.let { loc ->
+            maybeRefreshTrafficSignals(GeoPoint(loc.latitude, loc.longitude))
+        }
         syncSpeedCameras()
         syncParkedCarPin(forceNotify = true)
         engine.setOnMapViewportChangedListener { center, bounds ->
@@ -355,7 +383,10 @@ class PhoneNavigationController(
         engine.setDarkModeLightsEnabled(settingsManager.isDarkModeLightsEnabled)
         engine.setBuildings3DEnabled(settingsManager.isBuildings3DEnabled)
         engine.setSpeedAlertThresholdMph(settingsManager.speedAlertThresholdMph)
+        engine.setSpeedAlertEnabled(settingsManager.isSpeedAlertEnabled)
         engine.setIntersectionIconsEnabled(settingsManager.intersectionIconsEnabled)
+        engine.setTrafficSignalsEnabled(settingsManager.isTrafficSignalsEnabled)
+        engine.setRouteTrafficColorsEnabled(settingsManager.isRouteTrafficColorsEnabled)
         engine.setIntersectionControls(nearbyRoadFeatures.intersectionControls())
         updateJunctionCloseUpState(lastLocation)
         alertEngine.resetCooldowns()
@@ -372,7 +403,9 @@ class PhoneNavigationController(
 
     private fun resolveEffectiveSpeedLimitMph(): Double? {
         val direct = currentSpeedLimitMph
-        return if (direct != null && direct > 0.0) direct else null
+        if (direct != null && direct > 0.0) return direct
+        val fallback = roadEnvironmentSpeedLimitMph
+        return if (fallback != null && fallback > 0.0) fallback else null
     }
 
     private fun updateSpeedLimitForLocation(loc: Location, point: GeoPoint) {
@@ -527,6 +560,7 @@ class PhoneNavigationController(
         activeRoutePlan = plan
         activeDestinationTitle = candidate.title
         activeRouteWaypoints = plan.waypoints
+        calloutTurns = StreetCalloutText.buildTurnCallouts(plan.waypoints, plan.steps)
         if (!isReroute) {
             activeRouteSignals = emptyList()
             engine.setIntersectionControls(emptyList())
@@ -537,6 +571,7 @@ class PhoneNavigationController(
         engine.setRoute(plan.waypoints)
         wazeAlertPoller.updateRoute(plan.waypoints)
         refreshSpeedCamerasForRoute(plan.waypoints, requestId)
+        refreshTrafficSignalsForRoute(plan.waypoints, requestId)
         syncManeuverApproachTelemetry(lastLocation, plan)
         setJunctionCloseUpState(JunctionCloseUpState())
         updateJunctionCloseUpState(lastLocation)
@@ -572,6 +607,7 @@ class PhoneNavigationController(
         activeDestinationTitle = null
         activeRouteWaypoints = emptyList()
         activeRouteSignals = emptyList()
+        calloutTurns = emptyList()
         nearbyHazards = emptyList()
         engine.updateMapHazards(emptyList())
         engine.setIntersectionControls(emptyList())
@@ -594,12 +630,17 @@ class PhoneNavigationController(
         wazeAlertHistory = emptyMap()
         speedLimitResolver.reset()
         currentSpeedLimitMph = null
+        roadEnvironmentSpeedLimitMph = null
         lastEnvironmentLookupPoint = null
         lastStreetLookupPoint = null
         lastSpeedCameraLookupPoint = null
         lastSpeedCameraLookupTimeMs = 0L
         speedCameraFetchJob?.cancel()
         speedCameraFetchJob = null
+        trafficSignalFetchJob?.cancel()
+        trafficSignalFetchJob = null
+        lastTrafficSignalLookupPoint = null
+        lastTrafficSignalLookupTimeMs = 0L
         speedCameraAlertHistory = emptyMap()
         schoolRailAlertHistory = emptyMap()
         nearbySpeedCameras = emptyList()
@@ -607,8 +648,10 @@ class PhoneNavigationController(
         syncSpeedCameras()
         onSpeedCameraAlert?.invoke(null)
         lastLocation?.let { loc ->
-            maybeRefreshRoadEnvironment(GeoPoint(loc.latitude, loc.longitude))
-            refreshSpeedCamerasNear(GeoPoint(loc.latitude, loc.longitude), routeRequestGeneration)
+            val point = GeoPoint(loc.latitude, loc.longitude)
+            maybeRefreshRoadEnvironment(point)
+            refreshSpeedCamerasNear(point, routeRequestGeneration)
+            maybeRefreshTrafficSignals(point)
         }
         notifyNavigationState(false)
         updateHud()
@@ -714,6 +757,12 @@ class PhoneNavigationController(
             )
             laneGuidanceState = laneState
 
+            val currentPoint = loc?.let { GeoPoint(it.latitude, it.longitude) }
+            val upcomingCallout = StreetCalloutText.upcomingTurn(
+                turns = calloutTurns,
+                route = currentPlan.waypoints,
+                current = currentPoint
+            )
             engine.updateTurnGuidance(
                 active = true,
                 instruction = bannerInstruction,
@@ -722,7 +771,9 @@ class PhoneNavigationController(
                 secondaryText = thenText.takeIf { it.isNotBlank() },
                 exitNumber = exitNumber.takeIf { it.isNotBlank() },
                 roundaboutExitCount = roundabout?.exitCount ?: 0,
-                lanes = if (laneState.visible) laneState.lanes else emptyList()
+                lanes = if (laneState.visible) laneState.lanes else emptyList(),
+                calloutLabel = upcomingCallout?.label,
+                calloutLocation = upcomingCallout?.location
             )
             TurnNotificationController.updateGuidance(
                 context = appContext,
@@ -748,7 +799,8 @@ class PhoneNavigationController(
                     distanceRemainingText = formatDistanceRemainingText(totalRemainingMeters),
                     speedMph = speedMphRounded,
                     speedLimitMph = speedLimitMph,
-                    speedAlertThresholdMph = speedAlertThreshold
+                    speedAlertThresholdMph = speedAlertThreshold,
+                    speedAlertEnabled = settingsManager.isSpeedAlertEnabled
                 )
             )
         } else {
@@ -765,7 +817,8 @@ class PhoneNavigationController(
                     navigating = false,
                     speedMph = speedMphRounded,
                     speedLimitMph = speedLimitMph,
-                    speedAlertThresholdMph = speedAlertThreshold
+                    speedAlertThresholdMph = speedAlertThreshold,
+                    speedAlertEnabled = settingsManager.isSpeedAlertEnabled
                 )
             )
         }
@@ -869,16 +922,20 @@ class PhoneNavigationController(
     private fun osmCameraKindEnabled(kind: CameraKind): Boolean = when (kind) {
         CameraKind.SPEED -> settingsManager.speedCamerasEnabled
         CameraKind.RED_LIGHT -> settingsManager.redLightCamerasEnabled
+        CameraKind.ALPR -> settingsManager.alprCamerasEnabled
     }
 
     private fun wazeCameraKindEnabled(kind: CameraKind): Boolean =
-        settingsManager.isLiveWazeReportsEnabled && when (kind) {
+        settingsManager.isWazeLiveActive && when (kind) {
             CameraKind.SPEED -> settingsManager.isWazeSpeedCamerasEnabled
             CameraKind.RED_LIGHT -> settingsManager.isWazeRedLightCamerasEnabled
+            CameraKind.ALPR -> false
         }
 
     private fun anyOsmCameraAlertsEnabled(): Boolean =
-        settingsManager.speedCamerasEnabled || settingsManager.redLightCamerasEnabled
+        settingsManager.speedCamerasEnabled ||
+            settingsManager.redLightCamerasEnabled ||
+            settingsManager.alprCamerasEnabled
 
     private fun anyCameraAlertsEnabled(): Boolean =
         anyOsmCameraAlertsEnabled() ||
@@ -951,7 +1008,7 @@ class PhoneNavigationController(
     }
 
     private fun syncWazeMapAlerts() {
-        if (!settingsManager.isLiveWazeReportsEnabled) {
+        if (!settingsManager.isWazeLiveActive) {
             engine.clearWazeAlerts()
             return
         }
@@ -965,7 +1022,7 @@ class PhoneNavigationController(
     }
 
     private fun syncWazeTraffic() {
-        if (!settingsManager.isLiveWazeReportsEnabled || !settingsManager.isWazeTrafficEnabled) {
+        if (!settingsManager.isWazeLiveActive || !settingsManager.isWazeTrafficEnabled) {
             engine.clearWazeTraffic()
             return
         }
@@ -973,7 +1030,7 @@ class PhoneNavigationController(
     }
 
     private fun evaluateWazeAlerts(currentLoc: Location) {
-        if (!settingsManager.isLiveWazeReportsEnabled || wazeAlerts.isEmpty()) return
+        if (!settingsManager.isWazeLiveActive || wazeAlerts.isEmpty()) return
         val now = System.currentTimeMillis()
         wazeAlertHistory = wazeAlertHistory.filterValues {
             now - it < WazeAlertFilter.WARNING_COOLDOWN_MS
@@ -1079,6 +1136,7 @@ class PhoneNavigationController(
             )
             withContext(Dispatchers.Main.immediate) {
                 latestSpeedEdges = snapshot.speedEdges
+                roadEnvironmentSpeedLimitMph = snapshot.speedLimitMph
                 if (!snapshot.currentStreetName.isNullOrBlank()) {
                     engine.updateCurrentStreet(snapshot.currentStreetName)
                 }
@@ -1198,13 +1256,15 @@ class PhoneNavigationController(
         if (!anyRoadFeaturesEnabled() || waypoints.size < 2) return
         speedCameraFetchJob?.cancel()
         speedCameraFetchJob = scope.launch {
-            val snapshot = withContext(Dispatchers.IO) {
-                speedCameraProvider.fetchFeaturesForRoute(waypoints)
+            val (snapshot, deFlock) = withContext(Dispatchers.IO) {
+                val features = speedCameraProvider.fetchFeaturesForRoute(waypoints)
+                val plateReaders = DeFlockCameras.fetchAlongRoute(waypoints).orEmpty()
+                features to plateReaders
             }
             if (requestId != routeRequestGeneration || !anyRoadFeaturesEnabled()) {
                 return@launch
             }
-            applyRoadFeatures(snapshot)
+            applyRoadFeatures(snapshot, deFlock)
         }
     }
 
@@ -1212,18 +1272,23 @@ class PhoneNavigationController(
         if (!anyRoadFeaturesEnabled()) return
         speedCameraFetchJob?.cancel()
         speedCameraFetchJob = scope.launch {
-            val snapshot = withContext(Dispatchers.IO) {
-                speedCameraProvider.fetchFeaturesNear(point)
+            val (snapshot, deFlock) = withContext(Dispatchers.IO) {
+                val features = speedCameraProvider.fetchFeaturesNear(point)
+                val plateReaders = DeFlockCameras.fetchNear(point).orEmpty()
+                features to plateReaders
             }
             if (requestId != routeRequestGeneration ||
                 activeRoutePlan != null ||
                 !anyRoadFeaturesEnabled()
             ) return@launch
-            applyRoadFeatures(snapshot)
+            applyRoadFeatures(snapshot, deFlock)
         }
     }
 
-    private fun applyRoadFeatures(snapshot: RoadFeatureSnapshot) {
+    private fun applyRoadFeatures(
+        snapshot: RoadFeatureSnapshot,
+        deFlockCameras: List<SpeedCamera> = emptyList()
+    ) {
         nearbyRoadFeatures = snapshot
         val loc = lastLocation
         nearbyHazards = snapshot.features.mapNotNull { feature ->
@@ -1248,9 +1313,14 @@ class PhoneNavigationController(
         }
         engine.updateMapHazards(visibleMapHazards())
         engine.setIntersectionIconsEnabled(settingsManager.intersectionIconsEnabled)
+        engine.setTrafficSignalsEnabled(settingsManager.isTrafficSignalsEnabled)
         engine.setIntersectionControls(snapshot.intersectionControls())
-        nearbySpeedCameras = SpeedCameraDedup.dedupe(
+        val mergedCameras = roadCameraDiskCache.merge(
             snapshot.speedCameras(),
+            deFlockCameras
+        )
+        nearbySpeedCameras = SpeedCameraDedup.dedupe(
+            mergedCameras,
             nearbyHazards.map { it.location }
         )
         recomputeWazeSpeedCameras()
@@ -1262,6 +1332,49 @@ class PhoneNavigationController(
             settingsManager.isSchoolZoneAlertEnabled ||
             settingsManager.isRailroadAlertEnabled ||
             settingsManager.intersectionIconsEnabled
+
+    private fun maybeRefreshTrafficSignals(point: GeoPoint) {
+        if (!settingsManager.isTrafficSignalsEnabled || activeRoutePlan != null || isRerouting) return
+        if (trafficSignalFetchJob?.isActive == true) return
+        val now = System.currentTimeMillis()
+        val lastPoint = lastTrafficSignalLookupPoint
+        val movedMeters = if (lastPoint != null) {
+            SpeedCameraGeo.distanceMeters(lastPoint, point)
+        } else {
+            Double.MAX_VALUE
+        }
+        if (lastPoint != null && now - lastTrafficSignalLookupTimeMs < 10_000L && movedMeters < 150.0) {
+            return
+        }
+        lastTrafficSignalLookupPoint = point
+        lastTrafficSignalLookupTimeMs = now
+        val requestId = routeRequestGeneration
+        trafficSignalFetchJob = scope.launch {
+            val signals = withContext(Dispatchers.IO) {
+                trafficSignalRepository.refreshNear(point)
+            }
+            if (requestId != routeRequestGeneration || activeRoutePlan != null) return@launch
+            nearbyTrafficSignals = signals
+            engine.setTrafficSignalsEnabled(settingsManager.isTrafficSignalsEnabled)
+            engine.setTrafficSignals(signals.map { it.location })
+            Log.d("TrafficSignals", "near shown=${signals.size}")
+        }
+    }
+
+    private fun refreshTrafficSignalsForRoute(waypoints: List<GeoPoint>, requestId: Long) {
+        if (!settingsManager.isTrafficSignalsEnabled || waypoints.size < 2) return
+        trafficSignalFetchJob?.cancel()
+        trafficSignalFetchJob = scope.launch {
+            val signals = withContext(Dispatchers.IO) {
+                trafficSignalRepository.refreshAlongRoute(waypoints)
+            }
+            if (requestId != routeRequestGeneration) return@launch
+            nearbyTrafficSignals = signals
+            engine.setTrafficSignalsEnabled(settingsManager.isTrafficSignalsEnabled)
+            engine.setTrafficSignals(signals.map { it.location })
+            Log.d("TrafficSignals", "route shown=${signals.size}")
+        }
+    }
 
     private fun maybeRefreshSpeedCameras(point: GeoPoint) {
         if (!anyRoadFeaturesEnabled() || activeRoutePlan != null || isRerouting) return
@@ -1313,7 +1426,8 @@ class PhoneNavigationController(
             isNavigating = activeRoutePlan != null,
             nowMs = now,
             alertHistory = speedCameraAlertHistory,
-            existingAlertLocations = nearbyHazards.map { it.location }
+            existingAlertLocations = nearbyHazards.map { it.location },
+            alprCamerasEnabled = settingsManager.alprCamerasEnabled
         ) ?: return
         speedCameraAlertHistory = CameraAlertEvaluator.recordAlert(
             speedCameraAlertHistory,

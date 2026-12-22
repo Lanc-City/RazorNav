@@ -41,7 +41,10 @@ private data class CachedEntry<T>(
 class RoadEnvironmentProvider(
     private val endpoints: List<String> = listOf(
         "https://overpass-api.de/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter"
+        "https://overpass.kumi.systems/api/interpreter",
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+        "https://overpass.private.coffee/api/interpreter",
+        "https://overpass.openstreetmap.fr/api/interpreter"
     )
 ) {
 
@@ -171,14 +174,19 @@ class RoadEnvironmentProvider(
 
             val conn = (URL("$baseUrl?data=$encoded").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 4_000
-                readTimeout = 5_500
+                connectTimeout = 5_000
+                readTimeout = 10_000
+                setRequestProperty("Accept", "application/json")
                 setRequestProperty("User-Agent", "RazorNav-AndroidAuto/0.2")
             }
             try {
                 val code = conn.responseCode
                 if (code in 200..299) {
-                    return conn.inputStream.bufferedReader().use { it.readText() }
+                    val text = conn.inputStream.bufferedReader().use { it.readText() }
+                    val trimmed = text.trimStart()
+                    if (trimmed.startsWith("{") && trimmed.contains("\"elements\"")) return text
+                    endpointCooldownUntilMs[baseUrl] = now + 10_000L
+                    continue
                 }
                 if (code == 429 || code in 500..599) {
                     endpointCooldownUntilMs[baseUrl] = now + 25_000L

@@ -19,7 +19,7 @@ import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.Point
 
-/** Draws fixed OSM speed and red-light cameras as a symbol layer on the map. */
+/** Draws OSM speed, red-light and DeFlock plate-reader cameras as a symbol layer. */
 class SpeedCameraOverlay {
     private var cameras: List<SpeedCamera> = emptyList()
 
@@ -39,6 +39,9 @@ class SpeedCameraOverlay {
         }
         if (style.getImage(RED_LIGHT_ICON_ID) == null) {
             style.addImage(RED_LIGHT_ICON_ID, createRedLightCameraBitmap())
+        }
+        if (style.getImage(ALPR_ICON_ID) == null) {
+            style.addImage(ALPR_ICON_ID, createAlprCameraBitmap())
         }
 
         val features = cameras.map { camera ->
@@ -61,7 +64,8 @@ class SpeedCameraOverlay {
         val iconExpression = Expression.match(
             Expression.get(PROP_KIND),
             Expression.literal(ICON_ID),
-            Expression.stop(CameraKind.RED_LIGHT.name, RED_LIGHT_ICON_ID)
+            Expression.stop(CameraKind.RED_LIGHT.name, RED_LIGHT_ICON_ID),
+            Expression.stop(CameraKind.ALPR.name, ALPR_ICON_ID)
         )
         val existingLayer = style.getLayerAs<SymbolLayer>(LAYER_ID)
         if (existingLayer != null) {
@@ -176,9 +180,53 @@ class SpeedCameraOverlay {
         return bitmap
     }
 
+    private fun createAlprCameraBitmap(): Bitmap {
+        val width = 64
+        val height = 76
+        val bitmap = createBitmap(width, height)
+        val canvas = Canvas(bitmap)
+        val cx = width / 2f
+
+        val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = "#7C3AED".toColorInt()
+            style = Paint.Style.FILL
+        }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+        }
+        val platePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = "#7C3AED".toColorInt()
+            style = Paint.Style.FILL
+        }
+
+        canvas.drawCircle(cx, 30f, 25f, pinPaint)
+        canvas.drawCircle(cx, 30f, 25f, borderPaint)
+        val pointer = android.graphics.Path().apply {
+            moveTo(cx - 11f, 49f)
+            lineTo(cx + 11f, 49f)
+            lineTo(cx, 70f)
+            close()
+        }
+        canvas.drawPath(pointer, pinPaint)
+
+        // Plate reader: a small plate with a lens above it.
+        canvas.drawRoundRect(RectF(18f, 29f, 46f, 43f), 3f, 3f, platePaint)
+        canvas.drawCircle(cx, 20f, 4.5f, platePaint)
+        canvas.drawCircle(cx, 20f, 2f, inkPaint)
+        canvas.drawRoundRect(RectF(22f, 34f, 42f, 38f), 1.5f, 1.5f, inkPaint)
+        return bitmap
+    }
+
     companion object {
         const val ICON_ID = "razornav-icon-speed-camera"
         const val RED_LIGHT_ICON_ID = "razornav-icon-red-light-camera"
+        const val ALPR_ICON_ID = "razornav-icon-alpr-camera"
         const val SOURCE_ID = "razornav-speed-cameras-source"
         const val LAYER_ID = "razornav-speed-cameras-layer"
         private const val PROP_ID = "id"

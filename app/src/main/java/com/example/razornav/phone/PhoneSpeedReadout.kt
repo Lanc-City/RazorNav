@@ -143,7 +143,7 @@ class PhoneSpeedCluster(private val context: Context) {
         if (limitMph != null) {
             limitValueView.text = context.getString(R.string.hud_speed_limit_value, limitMph)
             limitSignView.visibility = View.VISIBLE
-            val speeding = speedMph != null &&
+            val speeding = state.speedAlertEnabled && speedMph != null &&
                     speedMph > (limitMph + state.speedAlertThresholdMph.toDouble())
             if (speeding) {
                 speedPillBg.setColor("#7F1D1D".toColorInt())
@@ -170,14 +170,17 @@ class PhoneSpeedCluster(private val context: Context) {
  * even when no route is active.
  */
 class PhoneIdleSpeedReadout(private val context: Context) {
-    val view: FrameLayout
+    val view: LinearLayout
 
     private val ringBg: GradientDrawable
     private val speedValueView: TextView
+    private val limitSignView: LinearLayout
+    private val limitValueView: TextView
 
     init {
         val dp = { value: Int -> PhoneUi.dp(context, value) }
         val diameter = dp(104)
+        val signDiameter = dp(70)
 
         ringBg = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
@@ -217,11 +220,56 @@ class PhoneIdleSpeedReadout(private val context: Context) {
             )
         }
 
-        view = FrameLayout(context).apply {
-            layoutParams = FrameLayout.LayoutParams(diameter, diameter)
+        val signBg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor("#121212".toColorInt())
+            setStroke(dp(3), "#DC2626".toColorInt())
+        }
+        val signHeader = TextView(context).apply {
+            text = context.getString(R.string.hud_speed_limit_label)
+            setTextColor("#FCA5A5".toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 2
+            includeFontPadding = false
+            setLineSpacing(0f, 0.9f)
+        }
+        limitValueView = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 1
+            includeFontPadding = false
+        }
+        limitSignView = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = signBg
+            minimumWidth = signDiameter
+            minimumHeight = signDiameter
+            setPadding(dp(5), dp(4), dp(5), dp(4))
+            visibility = View.GONE
+            addView(signHeader)
             addView(
-                inner,
-                FrameLayout.LayoutParams(diameter, diameter, Gravity.CENTER)
+                limitValueView,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
+        view = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(inner, LinearLayout.LayoutParams(diameter, diameter))
+            addView(
+                limitSignView,
+                LinearLayout.LayoutParams(signDiameter, signDiameter).apply {
+                    leftMargin = dp(8)
+                }
             )
         }
         render(PhoneHudState())
@@ -232,8 +280,14 @@ class PhoneIdleSpeedReadout(private val context: Context) {
             R.string.hud_speed_value,
             state.speedMph.coerceAtLeast(0)
         )
-        val limit = state.speedLimitMph
-        val speeding = limit != null && limit > 0 &&
+        val limit = state.speedLimitMph?.takeIf { it > 0 }
+        if (limit != null) {
+            limitValueView.text = context.getString(R.string.hud_speed_limit_value, limit)
+            limitSignView.visibility = View.VISIBLE
+        } else {
+            limitSignView.visibility = View.GONE
+        }
+        val speeding = state.speedAlertEnabled && limit != null &&
                 state.speedMph > limit + state.speedAlertThresholdMph
         if (speeding) {
             ringBg.setColor("#7F1D1D".toColorInt())

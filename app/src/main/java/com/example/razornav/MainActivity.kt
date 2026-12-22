@@ -3,13 +3,20 @@ package com.example.razornav
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import com.example.razornav.data.SettingsManager
 import com.example.razornav.phone.PhoneNavigationActivity
+import com.example.razornav.ui.WelcomeActivity
 
 /** Phone entry point. It opens the real phone navigation screen. */
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!SettingsManager(this).isWelcomeCompleted) {
+            startActivity(Intent(this, WelcomeActivity::class.java))
+            finish()
+            return
+        }
         startActivity(buildLaunchIntent(intent))
         finish()
     }

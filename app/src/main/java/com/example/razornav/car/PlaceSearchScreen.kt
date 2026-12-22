@@ -26,6 +26,8 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.example.razornav.map.CarMapEngine
 import com.example.razornav.routing.GeoPoint
+import com.example.razornav.routing.GooglePlaceSearchRouter
+import com.example.razornav.routing.GoogleWebSearch
 import com.example.razornav.routing.PhotonPlaceSearchProvider
 import com.example.razornav.routing.PlaceCandidate
 import com.example.razornav.routing.PlaceSearchProvider
@@ -65,6 +67,7 @@ class PlaceSearchScreen(
     carContext: CarContext,
     private val nearProvider: () -> GeoPoint,
     private val searchProvider: PlaceSearchProvider,
+    private val useGoogleSearch: () -> Boolean = { true },
     private val onPlaceSelected: (PlaceCandidate) -> Unit,
     private val mapEngine: CarMapEngine? = null,
     private val routeOptionsProvider: (suspend (origin: GeoPoint, destination: PlaceCandidate) -> List<PreviewRouteOption>)? = null,
@@ -75,6 +78,7 @@ class PlaceSearchScreen(
 ) : Screen(carContext) {
 
     private val screenScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val googleWebSearch = GoogleWebSearch()
     private var searchJob: Job? = null
     private var previewJob: Job? = null
 
@@ -154,10 +158,16 @@ class PlaceSearchScreen(
             lastSearchOrigin = near
             val searchResult = withContext(Dispatchers.IO) {
                 if (searchProvider is PhotonPlaceSearchProvider) {
-                    searchProvider.searchPlaces(
+                    GooglePlaceSearchRouter.searchPlaces(
+                        google = googleWebSearch,
+                        useGoogle = useGoogleSearch() && !isCategorySearch,
+                        autocomplete = !immediate,
                         query = trimmed,
                         near = near,
-                        restrictToLocalBox = isCategorySearch
+                        restrictToLocalBox = isCategorySearch,
+                        photonSearch = { q, point, localBox ->
+                            searchProvider.searchPlaces(q, point, localBox)
+                        }
                     )
                 } else {
                     searchProvider.searchPlaces(query = trimmed, near = near)

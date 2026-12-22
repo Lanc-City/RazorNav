@@ -20,6 +20,7 @@ interface CarMapEngine {
     fun updateLocation(latitude: Double, longitude: Double, bearing: Float?)
     fun updateSpeedTelemetry(speedMph: Double?, speedLimitMph: Double?)
     fun setSpeedAlertThresholdMph(thresholdMph: Int)
+    fun setSpeedAlertEnabled(enabled: Boolean) {}
     fun updateTripBanner(
         active: Boolean,
         etaText: String? = null,
@@ -31,6 +32,8 @@ interface CarMapEngine {
     fun setTrafficSignals(signals: List<GeoPoint>) {}
     fun setIntersectionControls(controls: List<RoadFeature>) {}
     fun setIntersectionIconsEnabled(enabled: Boolean) {}
+    fun setTrafficSignalsEnabled(enabled: Boolean) {}
+    fun setRouteTrafficColorsEnabled(enabled: Boolean) {}
     fun setParkedCar(pin: ParkedCarPin?) {}
     fun setSavedPlaces(home: PlaceCandidate?, work: PlaceCandidate?)
     fun fitBounds(points: List<GeoPoint>)

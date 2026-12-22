@@ -24,9 +24,10 @@ import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.Point
 
 /**
- * Renders stop signs and traffic lights as clustered, approach-filtered map
- * pins. The runtime source and layer are re-created on every MapLibre style
- * load (Day, Dusk and Night).
+ * Renders stop signs as clustered, approach-filtered map pins. Intersection
+ * traffic lights use [TrafficSignalOverlay] instead, which draws all fetched
+ * signals without a heading or approach filter. The runtime source and layer
+ * are re-created on every MapLibre style load (Day, Dusk and Night).
  */
 class IntersectionSignLayerController {
     private var enabled: Boolean = true
@@ -46,8 +47,7 @@ class IntersectionSignLayerController {
 
     fun setControls(features: List<RoadFeature>) {
         val next = features.filter {
-            it.kind == RoadFeatureKind.STOP_SIGN ||
-                it.kind == RoadFeatureKind.TRAFFIC_SIGNAL
+            it.kind == RoadFeatureKind.STOP_SIGN
         }
         if (next == controls) return
         controls = next
