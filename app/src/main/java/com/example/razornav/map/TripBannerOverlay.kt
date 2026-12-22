@@ -22,7 +22,10 @@ import androidx.core.graphics.createBitmap
 import androidx.core.graphics.toColorInt
 import androidx.core.view.isVisible
 
-class TripBannerOverlay(private val displayContext: Context) {
+class TripBannerOverlay(
+    private val displayContext: Context,
+    private val phoneTheme: Boolean = false
+) {
 
     private enum class SizeTier {
         COMPACT_PILL,
@@ -177,10 +180,10 @@ class TripBannerOverlay(private val displayContext: Context) {
         val sumTv = summaryView
         val etaTv = etaView
 
-        val cardFill = "#E61C1E21".toColorInt()
-        val cardStroke = "#33FFFFFF".toColorInt()
-        val closeFill = "#262A30".toColorInt()
-        val metaColor = "#E6E8EB".toColorInt()
+        val cardFill = (if (phoneTheme) "#F2121212" else "#E61C1E21").toColorInt()
+        val cardStroke = (if (phoneTheme) "#3B82F6" else "#33FFFFFF").toColorInt()
+        val closeFill = (if (phoneTheme) "#2563EB" else "#262A30").toColorInt()
+        val metaColor = (if (phoneTheme) "#60A5FA" else "#E6E8EB").toColorInt()
 
         card.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE

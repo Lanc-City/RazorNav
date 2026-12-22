@@ -29,6 +29,14 @@ class SettingsManager(context: Context) {
         Context.MODE_PRIVATE
     )
 
+    fun registerChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    fun unregisterChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
     var mapStyleMode: MapStyleMode
         get() {
             val saved = prefs.getString(KEY_MAP_STYLE_MODE, null)
@@ -77,6 +85,14 @@ class SettingsManager(context: Context) {
     var isTrafficSignalsEnabled: Boolean
         get() = prefs.getBoolean(KEY_TRAFFIC_SIGNALS_ENABLED, true)
         set(value) = prefs.edit { putBoolean(KEY_TRAFFIC_SIGNALS_ENABLED, value) }
+
+    var isBuildings3DEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BUILDINGS_3D_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_BUILDINGS_3D_ENABLED, value) }
+
+    var isWazePuckOnAndroidAutoEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAZE_PUCK_ON_ANDROID_AUTO, false)
+        set(value) = prefs.edit { putBoolean(KEY_WAZE_PUCK_ON_ANDROID_AUTO, value) }
 
     var isVoiceGuidanceEnabled: Boolean
         get() = prefs.getBoolean(KEY_VOICE_GUIDANCE, true)
@@ -133,6 +149,12 @@ class SettingsManager(context: Context) {
         get() = decodePlace(prefs.getString(KEY_WORK_PLACE, null))
         set(value) = prefs.edit {
             if (value == null) remove(KEY_WORK_PLACE) else putString(KEY_WORK_PLACE, encodePlace(value))
+        }
+
+    var parkedLocation: PlaceCandidate?
+        get() = decodePlace(prefs.getString(KEY_PARKED_PLACE, null))
+        set(value) = prefs.edit {
+            if (value == null) remove(KEY_PARKED_PLACE) else putString(KEY_PARKED_PLACE, encodePlace(value))
         }
 
     fun getFavorites(): List<PlaceCandidate> = decodePlaceList(prefs.getString(KEY_FAVORITES, null))
@@ -227,6 +249,8 @@ class SettingsManager(context: Context) {
         private const val KEY_DARK_MODE = "dark_mode"
         private const val KEY_DARK_MODE_LIGHTS = "dark_mode_lights"
         private const val KEY_TRAFFIC_SIGNALS_ENABLED = "traffic_signals_enabled"
+        private const val KEY_BUILDINGS_3D_ENABLED = "buildings_3d_enabled"
+        private const val KEY_WAZE_PUCK_ON_ANDROID_AUTO = "waze_puck_on_android_auto"
         private const val KEY_VOICE_GUIDANCE = "voice_guidance_enabled"
         private const val KEY_SPEED_ALERT_ENABLED = "speed_alert_enabled"
         private const val KEY_SCHOOL_ZONE_ALERT_ENABLED = "school_zone_alert_enabled"
@@ -237,6 +261,7 @@ class SettingsManager(context: Context) {
         private const val KEY_SPEED_ALERT_THRESHOLD_MPH = "speed_alert_threshold_mph"
         private const val KEY_HOME_PLACE = "home_place"
         private const val KEY_WORK_PLACE = "work_place"
+        private const val KEY_PARKED_PLACE = "parked_place"
         private const val KEY_FAVORITES = "favorite_places"
         private const val KEY_RECENTS = "recent_places"
     }

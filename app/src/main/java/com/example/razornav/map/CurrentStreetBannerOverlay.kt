@@ -16,7 +16,8 @@ import androidx.core.view.isVisible
 import kotlin.math.roundToInt
 
 class CurrentStreetBannerOverlay(
-    private val context: Context
+    private val context: Context,
+    private val phoneTheme: Boolean = false
 ) {
 
     private var bannerView: TextView? = null
@@ -40,21 +41,21 @@ class CurrentStreetBannerOverlay(
     fun createView(): View {
         val bg = GradientDrawable().apply {
             cornerRadius = dp(10).toFloat()
-            setColor("#E60F172A".toColorInt())
-            setStroke(dp(1), "#475569".toColorInt())
+            setColor((if (phoneTheme) "#F2121212" else "#E61C1C1E").toColorInt())
+            setStroke(dp(1), (if (phoneTheme) "#3B82F6" else "#3A3A3A").toColorInt())
         }
         bannerBackground = bg
 
         val view = TextView(context).apply {
             background = bg
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(9), dp(3), dp(9), dp(3))
             isVisible = false
         }
         bannerView = view
@@ -76,23 +77,24 @@ class CurrentStreetBannerOverlay(
         isDarkMode = dark
         val bg = bannerBackground ?: return
         if (dark) {
-            bg.setColor("#E60F172A".toColorInt())
-            bg.setStroke(dp(1), "#475569".toColorInt())
-            bannerView?.setTextColor(Color.WHITE)
+            bg.setColor((if (phoneTheme) "#F2121212" else "#E61C1C1E").toColorInt())
+            bg.setStroke(dp(1), (if (phoneTheme) "#3B82F6" else "#3A3A3A").toColorInt())
+            bannerView?.setTextColor(if (phoneTheme) "#F8FAFC".toColorInt() else Color.WHITE)
         } else {
-            bg.setColor("#F21E293B".toColorInt())
-            bg.setStroke(dp(1), "#64748B".toColorInt())
+            bg.setColor("#E61C1C1E".toColorInt())
+            bg.setStroke(dp(1), "#3A3A3A".toColorInt())
             bannerView?.setTextColor(Color.WHITE)
         }
     }
 
     fun updateStreet(active: Boolean, street: String?) {
         val normalized = normalizeStreetName(street)
-        this.active = active && !normalized.isNullOrBlank()
-        this.streetText = normalized
+        val short = StreetNameFormatter.shortName(normalized)
+        this.active = active && !short.isNullOrBlank()
+        this.streetText = short
         val view = bannerView ?: return
         if (this.active) {
-            view.text = normalized
+            view.text = short
             view.isVisible = true
         } else {
             view.isVisible = false
@@ -123,7 +125,8 @@ class CurrentStreetBannerOverlay(
         val safeRight = if (hasRect) rect.right - dp(8) else surfaceWidthPx - dp(12)
         val safeBottom = if (hasRect) rect.bottom - dp(8) else surfaceHeightPx - dp(12)
 
-        val anchorX = puckScreenX ?: (surfaceWidthPx * 0.5f)
+        val anchorX = puckScreenX ?: (safeLeft + (safeRight - safeLeft) * 0.5f)
+        val anchorY = puckScreenY ?: (safeTop + (safeBottom - safeTop) * 0.58f)
 
         val desiredLeft = (anchorX - badgeW * 0.5f).roundToInt()
         val maxAllowedRight = (safeRight - reservedRightWidthPx).coerceAtLeast(safeLeft + badgeW)
@@ -132,12 +135,11 @@ class CurrentStreetBannerOverlay(
             (maxAllowedRight - badgeW).coerceAtLeast(safeLeft)
         )
 
-        // Anchor street pill at bottom center of safe map viewport (above trip banner),
-        // ensuring it never overlaps or buries the navigation puck
-        val desiredTop = safeBottom - badgeH - dp(6)
+        // Anchor the street pill directly under the puck.
+        val desiredTop = (anchorY + dp(28)).roundToInt()
         val clampedTop = desiredTop.coerceIn(
             safeTop,
-            (safeBottom - badgeH).coerceAtLeast(safeTop)
+            (safeBottom - badgeH - dp(6)).coerceAtLeast(safeTop)
         )
 
         if (

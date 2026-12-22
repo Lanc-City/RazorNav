@@ -24,7 +24,10 @@ import androidx.core.graphics.createBitmap
 import androidx.core.graphics.toColorInt
 import androidx.core.view.isVisible
 
-class TurnBannerOverlay(private val displayContext: Context) {
+class TurnBannerOverlay(
+    private val displayContext: Context,
+    private val phoneTheme: Boolean = false
+) {
 
     private enum class SizeTier {
         COMPACT_PILL,
@@ -230,8 +233,12 @@ class TurnBannerOverlay(private val displayContext: Context) {
     }
 
     private fun applyTheme() {
-        val fillColor = "#E61C1E21".toColorInt()
-        val strokeColor = "#33FFFFFF".toColorInt()
+        val fillColor = (if (phoneTheme) "#F2121212" else "#E61C1E21").toColorInt()
+        val strokeColor = (if (phoneTheme) "#3B82F6" else "#33FFFFFF").toColorInt()
+        distanceView?.setTextColor(if (phoneTheme) "#60A5FA".toColorInt() else Color.WHITE)
+        secondaryView?.setTextColor(
+            if (phoneTheme) "#60A5FA".toColorInt() else "#E6E8EB".toColorInt()
+        )
 
         standardCard?.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE

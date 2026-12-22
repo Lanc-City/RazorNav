@@ -1,14 +1,20 @@
 package com.example.razornav.map
 
+import android.content.Context
 import android.graphics.Rect
-import androidx.car.app.SurfaceContainer
+import android.widget.FrameLayout
 import com.example.razornav.data.SettingsManager
 import com.example.razornav.routing.GeoPoint
 import com.example.razornav.routing.PlaceCandidate
 
 interface CarMapEngine {
-    fun attachSurface(surfaceContainer: SurfaceContainer)
-    fun detachSurface()
+    fun attachMapView(
+        container: FrameLayout,
+        displayContext: Context,
+        width: Int,
+        height: Int
+    )
+    fun detachMapView()
     fun updateVisibleArea(visibleArea: Rect) {}
     fun updateLocation(latitude: Double, longitude: Double, bearing: Float?)
     fun updateSpeedTelemetry(speedMph: Double?, speedLimitMph: Double?)
@@ -36,5 +42,7 @@ interface CarMapEngine {
     fun setAutoMapStyleEnabled(enabled: Boolean) {}
     fun setDarkMode(enabled: Boolean)
     fun setDarkModeLightsEnabled(enabled: Boolean)
+    fun setBuildings3DEnabled(enabled: Boolean) {}
+    fun setWazePuckOnCarEnabled(enabled: Boolean) {}
     fun destroy()
 }

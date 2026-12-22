@@ -5,6 +5,7 @@ package com.example.razornav.car
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -83,6 +84,10 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         context = carContext.applicationContext,
         styleUrl = resolveStyleUrl(settingsManager.resolveEffectiveMapStyleMode())
     )
+    private val mapSurfaceHost = CarSurfaceMapHost(
+        context = carContext.applicationContext,
+        mapEngine = mapEngine
+    )
     private val fusedLocationClient = LocationServices.getFusedLocationProviderClient(carContext)
     private val placeSearchProvider: PlaceSearchProvider = PhotonPlaceSearchProvider()
     private val routeProvider: RouteProvider = OsrmRouteProvider()
@@ -112,6 +117,18 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
     private var lastEnvironmentLookupPoint: GeoPoint? = null
     private var lastEnvironmentLookupTimeMs: Long = 0L
 
+    private val settingsChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        syncMapStyleSettings()
+        mapEngine.setTrafficSignals(
+            if (settingsManager.isTrafficSignalsEnabled) activeRouteSignals else emptyList()
+        )
+        mapEngine.setSpeedAlertThresholdMph(settingsManager.speedAlertThresholdMph)
+        alertEngine.resetCooldowns()
+        syncMapHazards()
+        syncSavedMarkers()
+        invalidate()
+    }
+
     private var activeDestination: PlaceCandidate? = null
     private var activeRouteWaypoints: List<GeoPoint> = emptyList()
     private var activeRoutePlan: RoutePlan? = null
@@ -135,6 +152,8 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         mapEngine.setMapStyleMode(settingsManager.mapStyleMode)
         mapEngine.setAutoMapStyleEnabled(settingsManager.isAutoMapStyleEnabled)
         mapEngine.setDarkModeLightsEnabled(settingsManager.isDarkModeLightsEnabled)
+        mapEngine.setBuildings3DEnabled(settingsManager.isBuildings3DEnabled)
+        mapEngine.setWazePuckOnCarEnabled(settingsManager.isWazePuckOnAndroidAutoEnabled)
     }
 
     private fun bindSurfaceOverlayCallbacks() {
@@ -292,7 +311,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         override fun onSurfaceAvailable(surfaceContainer: SurfaceContainer) {
             bindSurfaceOverlayCallbacks()
             syncMapStyleSettings()
-            mapEngine.attachSurface(surfaceContainer)
+            mapSurfaceHost.attach(surfaceContainer)
             mapEngine.setSpeedAlertThresholdMph(settingsManager.speedAlertThresholdMph)
             (mapEngine as? MapLibreCarMapEngine)?.setWeatherCondition(currentWeatherCondition)
             syncMapHazards()
@@ -343,7 +362,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         }
 
         override fun onSurfaceDestroyed(surfaceContainer: SurfaceContainer) {
-            mapEngine.detachSurface()
+            mapSurfaceHost.detach()
         }
 
         override fun onScroll(distanceX: Float, distanceY: Float) {
@@ -377,6 +396,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
             }
 
             override fun onResume(owner: LifecycleOwner) {
+                settingsManager.registerChangeListener(settingsChangeListener)
                 startLocationUpdates()
                 mapEngine.setSpeedAlertThresholdMph(settingsManager.speedAlertThresholdMph)
                 syncMapStyleSettings()
@@ -391,6 +411,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
             }
 
             override fun onPause(owner: LifecycleOwner) {
+                settingsManager.unregisterChangeListener(settingsChangeListener)
                 fusedLocationClient.removeLocationUpdates(locationCallback)
             }
 
@@ -507,9 +528,7 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                 hazardRadiusMeters = if (isNavigating) 260 else 90
             )
             withContext(Dispatchers.Main.immediate) {
-                if (!isNavigating) {
-                    (mapEngine as? MapLibreCarMapEngine)?.updateCurrentStreet(snapshot.currentStreetName)
-                }
+                (mapEngine as? MapLibreCarMapEngine)?.updateCurrentStreet(snapshot.currentStreetName)
                 snapshot.speedLimitMph?.let { fetchedLimit ->
                     currentSpeedLimitMph = fetchedLimit
                     lastKnownSpeedLimitMph = fetchedLimit
@@ -849,7 +868,6 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
         activeDestination = candidate
         offRouteStreak = 0
         isRerouting = true
-        (mapEngine as? MapLibreCarMapEngine)?.updateCurrentStreet(null)
         val requestId = ++routeRequestGeneration
         val origin = currentGeoPoint()
         val bearingDeg = lastLocation?.takeIf { it.hasBearing() }?.bearing
@@ -1258,6 +1276,12 @@ class MainNavigationScreen(carContext: CarContext) : Screen(carContext) {
                                 mapEngine.setTrafficSignals(
                                     if (enabled) activeRouteSignals else emptyList()
                                 )
+                            },
+                            onBuildings3DChanged = { enabled ->
+                                mapEngine.setBuildings3DEnabled(enabled)
+                            },
+                            onWazePuckChanged = { enabled ->
+                                mapEngine.setWazePuckOnCarEnabled(enabled)
                             },
                             onSpeedAlertSettingsChanged = {
                                 mapEngine.setSpeedAlertThresholdMph(settingsManager.speedAlertThresholdMph)
