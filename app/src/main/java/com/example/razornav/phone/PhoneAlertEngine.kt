@@ -66,7 +66,7 @@ class PhoneAlertEngine(
             AlertType.SCHOOL_ZONE, AlertType.RAILROAD_CROSSING -> 20_000L
             AlertType.TRAFFIC_FLOW -> 45_000L
             AlertType.LIGHT_TRAFFIC -> 60_000L
-            AlertType.HAZARD -> 25_000L
+            AlertType.HAZARD, AlertType.ROAD_ALERT -> 25_000L
         }
 
         if (type != AlertType.SPEED_LIMIT) {
@@ -97,7 +97,7 @@ class PhoneAlertEngine(
             AlertType.SPEED_LIMIT -> ToneGenerator.TONE_PROP_BEEP2
             AlertType.RAILROAD_CROSSING -> ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD
             AlertType.SCHOOL_ZONE -> ToneGenerator.TONE_PROP_BEEP
-            AlertType.TRAFFIC_FLOW, AlertType.LIGHT_TRAFFIC, AlertType.HAZARD -> ToneGenerator.TONE_PROP_PROMPT
+            AlertType.TRAFFIC_FLOW, AlertType.LIGHT_TRAFFIC, AlertType.HAZARD, AlertType.ROAD_ALERT -> ToneGenerator.TONE_PROP_PROMPT
         }
 
         runCatching { tg.startTone(tone, 220) }

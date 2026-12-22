@@ -3,7 +3,6 @@ package com.example.razornav.routing
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -17,7 +16,11 @@ class OverpassSpeedLimitProvider(
             runCatching {
                 val query = """
                     [out:json][timeout:6];
-                    way(around:$radiusMeters,${point.latitude},${point.longitude})["maxspeed"];
+                    (
+                      way(around:$radiusMeters,${point.latitude},${point.longitude})["highway"]["maxspeed"];
+                      way(around:$radiusMeters,${point.latitude},${point.longitude})["highway"]["maxspeed:forward"];
+                      way(around:$radiusMeters,${point.latitude},${point.longitude})["highway"]["maxspeed:backward"];
+                    );
                     out tags;
                 """.trimIndent()
 
@@ -44,20 +47,10 @@ class OverpassSpeedLimitProvider(
         val elements = root.optJSONArray("elements") ?: return null
         for (i in 0 until elements.length()) {
             val tags = elements.optJSONObject(i)?.optJSONObject("tags") ?: continue
-            val raw = tags.optString("maxspeed", "").trim().lowercase()
-            if (raw.isBlank()) continue
-
-            val numberMatch = Regex("""(\d+(?:\.\d+)?)""").find(raw) ?: continue
-            val value = numberMatch.groupValues[1].toDoubleOrNull() ?: continue
-
-            val mph = if (raw.contains("km/h") || raw.contains("kph")) {
-                value * 0.621371
-            } else {
-                value
-            }
-            if (mph in 5.0..130.0) {
-                return mph.roundToInt().toDouble()
-            }
+            val limit = SpeedLimitResolver.parseSpeedMph(tags.optString("maxspeed"))
+                ?: SpeedLimitResolver.parseSpeedMph(tags.optString("maxspeed:forward"))
+                ?: SpeedLimitResolver.parseSpeedMph(tags.optString("maxspeed:backward"))
+            if (limit != null) return limit.toDouble()
         }
         return null
     }

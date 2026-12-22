@@ -29,7 +29,8 @@ data class RoadEnvironmentSnapshot(
     val speedLimitMph: Double?,
     val hazards: List<NearbyHazard>,
     val trafficSignals: List<GeoPoint> = emptyList(),
-    val currentStreetName: String? = null
+    val currentStreetName: String? = null,
+    val speedEdges: List<SpeedLimitEdge> = emptyList()
 )
 
 private data class CachedEntry<T>(
@@ -48,7 +49,7 @@ class RoadEnvironmentProvider(
     private val routeSignalsCache = ConcurrentHashMap<String, CachedEntry<List<GeoPoint>>>()
     private val endpointCooldownUntilMs = ConcurrentHashMap<String, Long>()
 
-    private val snapshotTtlMs = 20_000L
+    private val snapshotTtlMs = 6_000L
     private val routeSignalsTtlMs = 120_000L
 
     suspend fun fetchSignalsAlongRoute(
@@ -136,13 +137,13 @@ class RoadEnvironmentProvider(
         val query = """
             [out:json][timeout:6];
             (
-              way(around:$speedRadiusMeters,${point.latitude},${point.longitude})["maxspeed"];
+              way(around:$speedRadiusMeters,${point.latitude},${point.longitude})["highway"]["maxspeed"];
+              way(around:$speedRadiusMeters,${point.latitude},${point.longitude})["highway"]["maxspeed:forward"];
+              way(around:$speedRadiusMeters,${point.latitude},${point.longitude})["highway"]["maxspeed:backward"];
               way(around:$speedRadiusMeters,${point.latitude},${point.longitude})["highway"]["name"];
-              nwr(around:$hazardRadiusMeters,${point.latitude},${point.longitude})["amenity"="school"];
-              nwr(around:$hazardRadiusMeters,${point.latitude},${point.longitude})["railway"~"^(level_crossing|crossing)${'$'}"];
-              node(around:$signalRadiusMeters,${point.latitude},${point.longitude})["highway"="traffic_signals"];
+              way(around:$speedRadiusMeters,${point.latitude},${point.longitude})["highway"]["ref"];
             );
-            out center tags;
+            out body geom;
         """.trimIndent()
 
         val responseText = executeOverpassQuery(query)
@@ -197,24 +198,35 @@ class RoadEnvironmentProvider(
             ?: return RoadEnvironmentSnapshot(null, emptyList(), emptyList(), null)
 
         var parsedLimit: Double? = null
+        var closestLimitDist = Double.MAX_VALUE
         var closestStreet: String? = null
         var closestStreetDist = Double.MAX_VALUE
         val hazards = mutableListOf<NearbyHazard>()
         val signals = mutableListOf<GeoPoint>()
+        val speedEdges = mutableListOf<SpeedLimitEdge>()
 
         for (i in 0 until elements.length()) {
             val el = elements.optJSONObject(i) ?: continue
             val tags = el.optJSONObject("tags") ?: continue
             val kindTag = el.optString("type", "obj")
             val osmId = el.optLong("id", i.toLong())
-
-            val maxSpeedRaw = tags.optString("maxspeed", "").trim().lowercase()
-            if (parsedLimit == null && maxSpeedRaw.isNotBlank()) {
-                parsedLimit = parseMaxSpeedMph(maxSpeedRaw)
-            }
-
+            val geometry = parseGeometry(el)
             val coords = extractGeoPoint(el) ?: continue
             val dist = distanceMeters(origin, coords)
+
+            if (kindTag == "way") {
+                val edge = SpeedLimitResolver.edgeFromTags(osmId, tags, geometry, coords)
+                if (edge != null) {
+                    speedEdges.add(edge)
+                    val edgeLimit = edge.baseLimitMph
+                        ?: edge.forwardLimitMph
+                        ?: edge.backwardLimitMph
+                    if (edgeLimit != null && dist < closestLimitDist) {
+                        closestLimitDist = dist
+                        parsedLimit = edgeLimit.toDouble()
+                    }
+                }
+            }
 
             val roadName = tags.optString("name").trim().takeIf { it.isNotEmpty() }
             if (kindTag == "way" && tags.optString("highway").isNotBlank() && roadName != null) {
@@ -264,17 +276,33 @@ class RoadEnvironmentProvider(
             speedLimitMph = parsedLimit,
             hazards = hazards,
             trafficSignals = signals,
-            currentStreetName = closestStreet
+            currentStreetName = closestStreet,
+            speedEdges = speedEdges.distinctBy { it.id }
         )
+    }
+
+    private fun parseGeometry(el: JSONObject): List<GeoPoint> {
+        val geometry = el.optJSONArray("geometry") ?: return emptyList()
+        val points = ArrayList<GeoPoint>(geometry.length())
+        for (i in 0 until geometry.length()) {
+            val pt = geometry.optJSONObject(i) ?: continue
+            if (!pt.has("lat") || !pt.has("lon")) continue
+            points.add(GeoPoint(pt.getDouble("lat"), pt.getDouble("lon")))
+        }
+        return points
     }
 
     private fun extractGeoPoint(el: JSONObject): GeoPoint? {
         if (el.has("lat") && el.has("lon")) {
             return GeoPoint(el.getDouble("lat"), el.getDouble("lon"))
         }
-        val center = el.optJSONObject("center") ?: return null
-        if (center.has("lat") && center.has("lon")) {
+        val center = el.optJSONObject("center")
+        if (center != null && center.has("lat") && center.has("lon")) {
             return GeoPoint(center.getDouble("lat"), center.getDouble("lon"))
+        }
+        val geometry = parseGeometry(el)
+        if (geometry.isNotEmpty()) {
+            return geometry[geometry.size / 2]
         }
         return null
     }
@@ -289,17 +317,6 @@ class RoadEnvironmentProvider(
             longitude = b.longitude
         }
         return locA.distanceTo(locB).toDouble()
-    }
-
-    private fun parseMaxSpeedMph(raw: String): Double? {
-        val numberMatch = Regex("""(\d+(?:\.\d+)?)""").find(raw) ?: return null
-        val value = numberMatch.groupValues[1].toDoubleOrNull() ?: return null
-        val mph = if (raw.contains("km/h") || raw.contains("kph")) {
-            value * 0.621371
-        } else {
-            value
-        }
-        return if (mph in 5.0..130.0) mph.roundToInt().toDouble() else null
     }
 
     private fun pointKey(pt: GeoPoint): String {

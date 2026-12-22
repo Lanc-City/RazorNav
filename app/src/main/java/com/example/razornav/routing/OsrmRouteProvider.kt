@@ -16,7 +16,9 @@ class OsrmRouteProvider(
         origin: GeoPoint,
         destination: GeoPoint,
         bearingDegrees: Float?,
-        isReroute: Boolean
+        isReroute: Boolean,
+        avoidTolls: Boolean,
+        avoidHighways: Boolean
     ): Result<RoutePlan> = withContext(Dispatchers.IO) {
         runCatching {
             val originCoord = "${origin.longitude},${origin.latitude}"
@@ -214,7 +216,12 @@ class OsrmRouteProvider(
                         RouteStep(
                             instruction = instruction,
                             distanceMeters = stepDistance,
-                            maneuverLocation = GeoPoint(latitude = lat, longitude = lon)
+                            maneuverLocation = GeoPoint(latitude = lat, longitude = lon),
+                            lanes = ValhallaLaneSignParser.parseLanes(maneuver),
+                            sign = ValhallaLaneSignParser.parseSign(maneuver),
+                            maneuverType = type,
+                            maneuverModifier = modifier,
+                            roundaboutExitCount = RoundaboutExitHelper.parseExitCount(maneuver)
                         )
                     )
                 }

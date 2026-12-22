@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.core.content.edit
 import com.example.razornav.routing.GeoPoint
 import com.example.razornav.routing.PlaceCandidate
+import com.example.razornav.routing.WazeAlertCategory
 import java.util.Calendar
 import kotlin.math.abs
 import org.json.JSONArray
@@ -94,9 +95,102 @@ class SettingsManager(context: Context) {
         get() = prefs.getBoolean(KEY_WAZE_PUCK_ON_ANDROID_AUTO, false)
         set(value) = prefs.edit { putBoolean(KEY_WAZE_PUCK_ON_ANDROID_AUTO, value) }
 
+    var isJunctionCloseUpsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_JUNCTION_CLOSE_UPS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_JUNCTION_CLOSE_UPS_ENABLED, value) }
+
+    var laneGuidanceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_LANE_GUIDANCE_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_LANE_GUIDANCE_ENABLED, value) }
+
     var isVoiceGuidanceEnabled: Boolean
         get() = prefs.getBoolean(KEY_VOICE_GUIDANCE, true)
         set(value) = prefs.edit { putBoolean(KEY_VOICE_GUIDANCE, value) }
+
+    var avoidTollsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AVOID_TOLLS_ENABLED, false)
+        set(value) = prefs.edit { putBoolean(KEY_AVOID_TOLLS_ENABLED, value) }
+
+    var avoidHighwaysEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AVOID_HIGHWAYS_ENABLED, false)
+        set(value) = prefs.edit { putBoolean(KEY_AVOID_HIGHWAYS_ENABLED, value) }
+
+    var turnNotificationEnabled: Boolean
+        get() = prefs.getBoolean(KEY_TURN_NOTIFICATION_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_TURN_NOTIFICATION_ENABLED, value) }
+
+    var speedCamerasEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SPEED_CAMERAS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_SPEED_CAMERAS_ENABLED, value) }
+
+    var speedCameraVoiceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SPEED_CAMERA_VOICE_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_SPEED_CAMERA_VOICE_ENABLED, value) }
+
+    var redLightCamerasEnabled: Boolean
+        get() = prefs.getBoolean(KEY_RED_LIGHT_CAMERAS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_RED_LIGHT_CAMERAS_ENABLED, value) }
+
+    /** Master privacy switch. Off stops all Waze network requests. */
+    var isLiveWazeReportsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_LIVE_WAZE_REPORTS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_LIVE_WAZE_REPORTS_ENABLED, value) }
+
+    var isWazeTrafficEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAZE_TRAFFIC_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_WAZE_TRAFFIC_ENABLED, value) }
+
+    var isWazePoliceAlertsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAZE_POLICE_ALERTS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_WAZE_POLICE_ALERTS_ENABLED, value) }
+
+    var isWazeCrashAlertsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAZE_CRASH_ALERTS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_WAZE_CRASH_ALERTS_ENABLED, value) }
+
+    var isWazeHazardAlertsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAZE_HAZARD_ALERTS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_WAZE_HAZARD_ALERTS_ENABLED, value) }
+
+    var isWazeWeatherAlertsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAZE_WEATHER_ALERTS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_WAZE_WEATHER_ALERTS_ENABLED, value) }
+
+    var isWazeRoadworksAlertsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAZE_ROADWORKS_ALERTS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_WAZE_ROADWORKS_ALERTS_ENABLED, value) }
+
+    var isWazeClosureAlertsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAZE_CLOSURE_ALERTS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_WAZE_CLOSURE_ALERTS_ENABLED, value) }
+
+    var isWazeSpeedCamerasEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAZE_SPEED_CAMERAS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_WAZE_SPEED_CAMERAS_ENABLED, value) }
+
+    var isWazeRedLightCamerasEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAZE_RED_LIGHT_CAMERAS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_WAZE_RED_LIGHT_CAMERAS_ENABLED, value) }
+
+    fun hasAnyWazeCategoryEnabled(): Boolean = enabledWazeCategories().isNotEmpty()
+
+    fun hasAnyWazeFeedEnabled(): Boolean =
+        isLiveWazeReportsEnabled &&
+            (enabledWazeCategories().isNotEmpty() || isWazeTrafficEnabled)
+
+    fun enabledWazeCategories(): Set<WazeAlertCategory> {
+        if (!isLiveWazeReportsEnabled) return emptySet()
+        val enabled = mutableSetOf<WazeAlertCategory>()
+        if (isWazePoliceAlertsEnabled) enabled.add(WazeAlertCategory.POLICE)
+        if (isWazeCrashAlertsEnabled) enabled.add(WazeAlertCategory.CRASH)
+        if (isWazeHazardAlertsEnabled) enabled.add(WazeAlertCategory.HAZARD)
+        if (isWazeWeatherAlertsEnabled) enabled.add(WazeAlertCategory.WEATHER)
+        if (isWazeRoadworksAlertsEnabled) enabled.add(WazeAlertCategory.ROADWORKS)
+        if (isWazeClosureAlertsEnabled) enabled.add(WazeAlertCategory.CLOSURE)
+        if (isWazeSpeedCamerasEnabled) enabled.add(WazeAlertCategory.SPEED_CAMERA)
+        if (isWazeRedLightCamerasEnabled) enabled.add(WazeAlertCategory.RED_LIGHT_CAMERA)
+        return enabled
+    }
 
     var isSpeedAlertEnabled: Boolean
         get() = prefs.getBoolean(KEY_SPEED_ALERT_ENABLED, true)
@@ -110,17 +204,17 @@ class SettingsManager(context: Context) {
         get() = prefs.getBoolean(KEY_RAILROAD_ALERT_ENABLED, true)
         set(value) = prefs.edit { putBoolean(KEY_RAILROAD_ALERT_ENABLED, value) }
 
-    var isTrafficFlowAlertEnabled: Boolean
-        get() = prefs.getBoolean(KEY_TRAFFIC_FLOW_ALERT_ENABLED, true)
-        set(value) = prefs.edit { putBoolean(KEY_TRAFFIC_FLOW_ALERT_ENABLED, value) }
+    var intersectionIconsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_INTERSECTION_ICONS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_INTERSECTION_ICONS_ENABLED, value) }
 
-    var isLightTrafficAlertEnabled: Boolean
-        get() = prefs.getBoolean(KEY_LIGHT_TRAFFIC_ALERT_ENABLED, false)
-        set(value) = prefs.edit { putBoolean(KEY_LIGHT_TRAFFIC_ALERT_ENABLED, value) }
+    var roundaboutDiagramsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ROUNDABOUT_DIAGRAMS_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_ROUNDABOUT_DIAGRAMS_ENABLED, value) }
 
-    var isHazardAlertEnabled: Boolean
-        get() = prefs.getBoolean(KEY_HAZARD_ALERT_ENABLED, true)
-        set(value) = prefs.edit { putBoolean(KEY_HAZARD_ALERT_ENABLED, value) }
+    var parkedCarPinEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PARKED_CAR_PIN_ENABLED, true)
+        set(value) = prefs.edit { putBoolean(KEY_PARKED_CAR_PIN_ENABLED, value) }
 
     var speedAlertThresholdMph: Int
         get() {
@@ -251,13 +345,31 @@ class SettingsManager(context: Context) {
         private const val KEY_TRAFFIC_SIGNALS_ENABLED = "traffic_signals_enabled"
         private const val KEY_BUILDINGS_3D_ENABLED = "buildings_3d_enabled"
         private const val KEY_WAZE_PUCK_ON_ANDROID_AUTO = "waze_puck_on_android_auto"
+        private const val KEY_JUNCTION_CLOSE_UPS_ENABLED = "junction_close_ups_enabled"
+        private const val KEY_LANE_GUIDANCE_ENABLED = "lane_guidance_enabled"
         private const val KEY_VOICE_GUIDANCE = "voice_guidance_enabled"
+        private const val KEY_AVOID_TOLLS_ENABLED = "avoid_tolls_enabled"
+        private const val KEY_AVOID_HIGHWAYS_ENABLED = "avoid_highways_enabled"
+        private const val KEY_TURN_NOTIFICATION_ENABLED = "turn_notification_enabled"
+        private const val KEY_SPEED_CAMERAS_ENABLED = "speed_cameras_enabled"
+        private const val KEY_SPEED_CAMERA_VOICE_ENABLED = "speed_camera_voice_enabled"
+        private const val KEY_RED_LIGHT_CAMERAS_ENABLED = "red_light_cameras_enabled"
+        private const val KEY_LIVE_WAZE_REPORTS_ENABLED = "live_waze_reports_enabled"
+        private const val KEY_WAZE_POLICE_ALERTS_ENABLED = "waze_police_alerts_enabled"
+        private const val KEY_WAZE_CRASH_ALERTS_ENABLED = "waze_crash_alerts_enabled"
+        private const val KEY_WAZE_HAZARD_ALERTS_ENABLED = "waze_hazard_alerts_enabled"
+        private const val KEY_WAZE_WEATHER_ALERTS_ENABLED = "waze_weather_alerts_enabled"
+        private const val KEY_WAZE_ROADWORKS_ALERTS_ENABLED = "waze_roadworks_alerts_enabled"
+        private const val KEY_WAZE_CLOSURE_ALERTS_ENABLED = "waze_closure_alerts_enabled"
+        private const val KEY_WAZE_SPEED_CAMERAS_ENABLED = "waze_speed_cameras_enabled"
+        private const val KEY_WAZE_RED_LIGHT_CAMERAS_ENABLED = "waze_red_light_cameras_enabled"
+        private const val KEY_WAZE_TRAFFIC_ENABLED = "waze_traffic_enabled"
         private const val KEY_SPEED_ALERT_ENABLED = "speed_alert_enabled"
         private const val KEY_SCHOOL_ZONE_ALERT_ENABLED = "school_zone_alert_enabled"
         private const val KEY_RAILROAD_ALERT_ENABLED = "railroad_alert_enabled"
-        private const val KEY_TRAFFIC_FLOW_ALERT_ENABLED = "traffic_flow_alert_enabled"
-        private const val KEY_LIGHT_TRAFFIC_ALERT_ENABLED = "light_traffic_alert_enabled"
-        private const val KEY_HAZARD_ALERT_ENABLED = "hazard_alert_enabled"
+        private const val KEY_INTERSECTION_ICONS_ENABLED = "intersection_icons_enabled"
+        private const val KEY_ROUNDABOUT_DIAGRAMS_ENABLED = "roundabout_diagrams_enabled"
+        private const val KEY_PARKED_CAR_PIN_ENABLED = "parked_car_pin_enabled"
         private const val KEY_SPEED_ALERT_THRESHOLD_MPH = "speed_alert_threshold_mph"
         private const val KEY_HOME_PLACE = "home_place"
         private const val KEY_WORK_PLACE = "work_place"

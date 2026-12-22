@@ -8,7 +8,12 @@ data class GeoPoint(
 data class RouteStep(
     val instruction: String,
     val distanceMeters: Double,
-    val maneuverLocation: GeoPoint
+    val maneuverLocation: GeoPoint,
+    val lanes: List<RouteLane> = emptyList(),
+    val sign: RouteSign = RouteSign(),
+    val maneuverType: String = "",
+    val maneuverModifier: String = "",
+    val roundaboutExitCount: Int = 0
 )
 
 data class RoutePlan(
@@ -23,6 +28,8 @@ interface RouteProvider {
         origin: GeoPoint,
         destination: GeoPoint,
         bearingDegrees: Float? = null,
-        isReroute: Boolean = false
+        isReroute: Boolean = false,
+        avoidTolls: Boolean = false,
+        avoidHighways: Boolean = false
     ): Result<RoutePlan>
 }

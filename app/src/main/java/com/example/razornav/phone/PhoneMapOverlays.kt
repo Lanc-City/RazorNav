@@ -6,10 +6,12 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.car.app.navigation.model.Maneuver
 import androidx.core.graphics.toColorInt
+import com.example.razornav.routing.LaneGuideline
 
 /**
  * Overlay layer that never takes map touches by itself. Only its interactive
@@ -40,12 +42,14 @@ class PhoneIdleChrome(
         fun onSettingsClicked()
         fun onLocateClicked()
         fun onParkedClicked()
+        fun onWalkBackClicked()
         fun onMapModeToggled()
     }
 
     val view: FrameLayout = PhonePassThroughFrameLayout(context)
 
     private lateinit var modeButton: TextView
+    private lateinit var walkBackButton: TextView
 
     init {
         val dp = { value: Int -> PhoneUi.dp(context, value) }
@@ -111,6 +115,31 @@ class PhoneIdleChrome(
         }
         searchBar.addView(settingsButton)
         topArea.addView(searchBar)
+
+        walkBackButton = TextView(context).apply {
+            text = "Walk back to parked car"
+            setTextColor("#FFFFFF".toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            includeFontPadding = false
+            isClickable = true
+            contentDescription = "Walk back to parked car"
+            setPadding(dp(16), 0, dp(16), 0)
+            background = PhoneUi.roundedBackground(
+                context,
+                PhoneUi.COLOR_BLUE,
+                20,
+                PhoneUi.COLOR_BLUE_LIGHT
+            )
+            setOnClickListener { callbacks.onWalkBackClicked() }
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(40)
+            ).apply { topMargin = dp(8) }
+        }
+        topArea.addView(walkBackButton)
         view.addView(topArea)
 
         val rightColumn = LinearLayout(context).apply {
@@ -155,6 +184,10 @@ class PhoneIdleChrome(
         modeButton.text = if (is3D) "3D" else "2D"
         PhoneUi.applyCircleStyle(modeButton, is3D)
     }
+
+    fun setParkedCarAvailable(available: Boolean) {
+        walkBackButton.visibility = if (available) View.VISIBLE else View.GONE
+    }
 }
 
 /**
@@ -174,6 +207,11 @@ class PhoneNavigationHud(
     private lateinit var arrowView: TextView
     private lateinit var distanceView: TextView
     private lateinit var instructionView: TextView
+    private lateinit var exitRow: LinearLayout
+    private lateinit var exitPill: TextView
+    private lateinit var exitTextView: TextView
+    private lateinit var laneScroll: HorizontalScrollView
+    private lateinit var laneRow: LinearLayout
     private lateinit var thenView: TextView
     private lateinit var infoPrimary: TextView
     private lateinit var infoSecondary: TextView
@@ -238,6 +276,57 @@ class PhoneNavigationHud(
         }
         maneuverCard.addView(instructionView)
 
+        exitRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        exitPill = TextView(context).apply {
+            setTextColor("#FFFFFF".toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            maxWidth = dp(110)
+            includeFontPadding = false
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = PhoneUi.roundedBackground(
+                context,
+                PhoneUi.COLOR_BLUE,
+                10,
+                PhoneUi.COLOR_BLUE_LIGHT
+            )
+            visibility = View.GONE
+        }
+        exitRow.addView(
+            exitPill,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(8) }
+        )
+        exitTextView = TextView(context).apply {
+            setTextColor("#FFFFFF".toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            includeFontPadding = false
+            visibility = View.GONE
+        }
+        exitRow.addView(
+            exitTextView,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        maneuverCard.addView(
+            exitRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(26)
+            ).apply { topMargin = dp(4) }
+        )
+
         thenView = TextView(context).apply {
             setTextColor(PhoneUi.COLOR_BLUE_LIGHT.toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -248,6 +337,30 @@ class PhoneNavigationHud(
             visibility = View.GONE
         }
         maneuverCard.addView(thenView)
+        laneScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isFillViewport = true
+            visibility = View.GONE
+        }
+        laneRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        laneScroll.addView(
+            laneRow,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        maneuverCard.addView(
+            laneScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(36)
+            ).apply { topMargin = dp(6) }
+        )
         view.addView(maneuverCard)
 
         val sideColumn = LinearLayout(context).apply {
@@ -376,9 +489,14 @@ class PhoneNavigationHud(
             return
         }
         view.visibility = View.VISIBLE
-        arrowView.text = maneuverGlyph(state.maneuverType)
+        arrowView.text = if (state.roundaboutExitCount > 0) {
+            "↻${state.roundaboutExitCount}"
+        } else {
+            maneuverGlyph(state.maneuverType)
+        }
         distanceView.text = state.maneuverDistanceText
         instructionView.text = state.maneuverInstruction.ifBlank { "Continue on route" }
+        renderExitAndLanes(state)
         thenView.text = state.thenText
         thenView.visibility = if (state.thenText.isBlank()) View.GONE else View.VISIBLE
 
@@ -393,6 +511,62 @@ class PhoneNavigationHud(
         }
         infoSecondary.visibility = if (infoSecondary.text.isBlank()) View.GONE else View.VISIBLE
         speedCluster.render(state)
+    }
+
+    private fun renderExitAndLanes(state: PhoneHudState) {
+        val exitNumber = state.exitNumber.trim()
+        val exitText = state.exitText.trim()
+        if (exitNumber.isBlank() && exitText.isBlank()) {
+            exitRow.visibility = View.GONE
+        } else {
+            exitRow.visibility = View.VISIBLE
+            if (exitNumber.isNotBlank()) {
+                exitPill.text = if (exitNumber.startsWith("Exit ", ignoreCase = true)) {
+                    exitNumber
+                } else {
+                    "Exit $exitNumber"
+                }
+                exitPill.visibility = View.VISIBLE
+            } else {
+                exitPill.visibility = View.GONE
+            }
+            exitTextView.text = exitText
+            exitTextView.visibility = if (exitText.isNotBlank()) View.VISIBLE else View.GONE
+        }
+        renderLanes(state.laneGuidelines)
+    }
+
+    private fun renderLanes(lanes: List<LaneGuideline>) {
+        laneRow.removeAllViews()
+        if (lanes.isEmpty()) {
+            laneScroll.visibility = View.GONE
+            return
+        }
+        laneScroll.visibility = View.VISIBLE
+        val dp = { value: Int -> PhoneUi.dp(context, value) }
+        val scrollable = lanes.size > 8
+        laneScroll.isEnabled = scrollable
+        laneScroll.isFillViewport = !scrollable
+        laneRow.gravity = if (scrollable) {
+            Gravity.START or Gravity.CENTER_VERTICAL
+        } else {
+            Gravity.CENTER_VERTICAL
+        }
+        laneRow.layoutParams = FrameLayout.LayoutParams(
+            if (scrollable) FrameLayout.LayoutParams.WRAP_CONTENT else FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        )
+        for (guideline in lanes) {
+            val laneView = LaneArrowView(context).apply {
+                setGuideline(guideline)
+            }
+            laneRow.addView(
+                laneView,
+                LinearLayout.LayoutParams(dp(30), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                    rightMargin = dp(4)
+                }
+            )
+        }
     }
 
     private fun maneuverGlyph(maneuverType: Int): String = when (maneuverType) {

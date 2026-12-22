@@ -6,6 +6,7 @@ import android.widget.FrameLayout
 import com.example.razornav.data.SettingsManager
 import com.example.razornav.routing.GeoPoint
 import com.example.razornav.routing.PlaceCandidate
+import com.example.razornav.routing.RoadFeature
 
 interface CarMapEngine {
     fun attachMapView(
@@ -28,6 +29,9 @@ interface CarMapEngine {
     fun setRoute(waypoints: List<GeoPoint>)
     fun clearRoute()
     fun setTrafficSignals(signals: List<GeoPoint>) {}
+    fun setIntersectionControls(controls: List<RoadFeature>) {}
+    fun setIntersectionIconsEnabled(enabled: Boolean) {}
+    fun setParkedCar(pin: ParkedCarPin?) {}
     fun setSavedPlaces(home: PlaceCandidate?, work: PlaceCandidate?)
     fun fitBounds(points: List<GeoPoint>)
     fun updateTurnBanner(instruction: String?, distanceText: String?)

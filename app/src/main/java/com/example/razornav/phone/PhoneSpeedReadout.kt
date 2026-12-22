@@ -28,10 +28,7 @@ class PhoneSpeedCluster(private val context: Context) {
     private val speedValueView: TextView
     private val limitSignView: LinearLayout
     private val limitValueView: TextView
-
-    private var candidateLimitInt: Int? = null
-    private var candidateLimitStreak: Int = 0
-    private var confirmedLimitMph: Double? = null
+    private var renderedLimitMph: Int? = null
 
     init {
         val dp = { value: Int -> PhoneUi.dp(context, value) }
@@ -139,12 +136,12 @@ class PhoneSpeedCluster(private val context: Context) {
             state.speedMph.coerceAtLeast(0)
         )
 
-        val limitMph = resolveStabilizedSpeedLimit(state.speedLimitMph?.toDouble())
+        val limitMph = state.speedLimitMph?.takeIf { it > 0 }
+        renderedLimitMph = limitMph
         val normalFill = "#121212"
         val normalStroke = "#3B82F6"
-        if (limitMph != null && limitMph > 0.0) {
-            val displayLimit = limitMph.roundToInt()
-            limitValueView.text = context.getString(R.string.hud_speed_limit_value, displayLimit)
+        if (limitMph != null) {
+            limitValueView.text = context.getString(R.string.hud_speed_limit_value, limitMph)
             limitSignView.visibility = View.VISIBLE
             val speeding = speedMph != null &&
                     speedMph > (limitMph + state.speedAlertThresholdMph.toDouble())
@@ -165,39 +162,6 @@ class PhoneSpeedCluster(private val context: Context) {
         }
     }
 
-    private fun resolveStabilizedSpeedLimit(rawLimitMph: Double?): Double? {
-        if (rawLimitMph == null || rawLimitMph <= 0.0) {
-            candidateLimitInt = null
-            candidateLimitStreak = 0
-            confirmedLimitMph = null
-            return null
-        }
-        val rounded = rawLimitMph.roundToInt()
-        val currentConfirmed = confirmedLimitMph?.roundToInt()
-        if (currentConfirmed == null) {
-            confirmedLimitMph = rounded.toDouble()
-            candidateLimitInt = rounded
-            candidateLimitStreak = 1
-            return confirmedLimitMph
-        }
-        if (rounded == currentConfirmed) {
-            candidateLimitInt = rounded
-            candidateLimitStreak = 0
-            return confirmedLimitMph
-        }
-        if (candidateLimitInt == rounded) {
-            candidateLimitStreak++
-        } else {
-            candidateLimitInt = rounded
-            candidateLimitStreak = 1
-        }
-        val jumpDelta = abs(rounded - currentConfirmed)
-        if (candidateLimitStreak >= 2 || jumpDelta >= 10) {
-            confirmedLimitMph = rounded.toDouble()
-            candidateLimitStreak = 0
-        }
-        return confirmedLimitMph
-    }
 }
 
 /**

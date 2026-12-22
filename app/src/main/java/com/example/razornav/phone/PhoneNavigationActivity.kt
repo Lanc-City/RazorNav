@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.location.Location
+import android.os.Build
 import android.os.Bundle
 import android.text.TextUtils
 import android.util.TypedValue
@@ -16,6 +17,7 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -29,7 +31,7 @@ import androidx.core.view.WindowInsetsCompat
 import com.example.razornav.data.SettingsManager
 import com.example.razornav.map.MapLibreCarMapEngine
 import com.example.razornav.routing.GeoPoint
-import com.example.razornav.routing.OsrmRouteProvider
+import com.example.razornav.routing.ValhallaRouteProvider
 import com.example.razornav.routing.PlaceCandidate
 import com.example.razornav.routing.RoutePlan
 import java.text.SimpleDateFormat
@@ -61,12 +63,11 @@ class PhoneNavigationActivity : ComponentActivity() {
     private lateinit var sheetLayer: PhonePassThroughFrameLayout
     private lateinit var idleChrome: PhoneIdleChrome
     private lateinit var hud: PhoneNavigationHud
+    private lateinit var cameraCard: CameraCard
     private lateinit var speedReadout: PhoneIdleSpeedReadout
     private lateinit var speedReadoutHost: FrameLayout
     private lateinit var streetBanner: PhoneStreetBanner
     private lateinit var previewChromeHost: FrameLayout
-    private lateinit var previewTitleText: TextView
-    private lateinit var previewPillText: TextView
 
     private var mapAttached: Boolean = false
     private var lastMapWidth: Int = 0
@@ -75,11 +76,13 @@ class PhoneNavigationActivity : ComponentActivity() {
     private var lastHudState: PhoneHudState? = null
 
     private val reverseGeocoder = PhoneReverseGeocoder()
+    private val nearbyPlaceLookup = NearbyPlaceLookup()
     private val previewScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val previewRouteProvider = OsrmRouteProvider()
+    private val previewRouteProvider = ValhallaRouteProvider()
 
     private var placeSheetToken: Int = 0
     private var reverseJob: Job? = null
+    private var nearbyJob: Job? = null
     private var activePinCandidate: PlaceCandidate? = null
 
     private var previewJob: Job? = null
@@ -87,18 +90,28 @@ class PhoneNavigationActivity : ComponentActivity() {
     private var previewRawPlans: List<RoutePlan> = emptyList()
     private var previewOptions: List<PhoneRouteOption> = emptyList()
     private var previewSelectedIndex: Int = 0
+    private var previewStops: List<PlaceCandidate> = emptyList()
+    private var previewTopInsetPx: Int = 0
+    private var previewBottomInsetPx: Int = 0
     private var previewTravelMode: String = "Drive"
     private var previewAvoidHighways: Boolean = false
     private var previewAvoidTolls: Boolean = false
     private var previewLoading: Boolean = false
     private var previewError: String? = null
+    private var previewReverseEndpoints: Boolean = false
+    private var pendingIntentDestination: PlaceCandidate? = null
     private val previewModes = listOf("Drive", "Bike", "Walk")
+    private val maxPreviewStops = 3
 
     private val locationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         controller.start()
     }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
 
     private val settingsLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -109,6 +122,14 @@ class PhoneNavigationActivity : ComponentActivity() {
     ) { result ->
         if (result.resultCode == RESULT_OK) {
             handleSearchResult(result.data)
+        }
+    }
+
+    private val stopPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            handleStopPickerResult(result.data)
         }
     }
 
@@ -147,6 +168,13 @@ class PhoneNavigationActivity : ComponentActivity() {
                 applyNavigationMode(false)
             }
         }
+        controller.onSpeedCameraAlert = { event ->
+            if (event == null) {
+                cameraCard.hide()
+            } else {
+                cameraCard.show(event.camera, event.distanceMeters, event.combinedCallout)
+            }
+        }
 
         val dp = { value: Int -> PhoneUi.dp(this, value) }
         val root = FrameLayout(this).apply {
@@ -172,6 +200,7 @@ class PhoneNavigationActivity : ComponentActivity() {
                 override fun onSettingsClicked() = openSettings()
                 override fun onLocateClicked() = engine.recenter()
                 override fun onParkedClicked() = showParkedSheet()
+                override fun onWalkBackClicked() = startWalkBack()
                 override fun onMapModeToggled() {
                     isMap3D = !isMap3D
                     engine.setCameraViewMode(
@@ -192,6 +221,9 @@ class PhoneNavigationActivity : ComponentActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+        controller.onParkedCarStateChanged = { pin ->
+            idleChrome.setParkedCarAvailable(pin != null)
+        }
 
         streetBanner = PhoneStreetBanner(this)
         root.addView(
@@ -241,58 +273,31 @@ class PhoneNavigationActivity : ComponentActivity() {
             )
         )
 
+        cameraCard = CameraCard(this)
+        val cameraCardHost = PhonePassThroughFrameLayout(this)
+        cameraCardHost.addView(
+            cameraCard.view,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                leftMargin = dp(16)
+                rightMargin = dp(16)
+                bottomMargin = dp(148)
+            }
+        )
+        root.addView(
+            cameraCardHost,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
         previewChromeHost = PhonePassThroughFrameLayout(this).apply {
             visibility = View.GONE
         }
-        val previewCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = PhoneUi.roundedBackground(
-                this@PhoneNavigationActivity,
-                PhoneUi.COLOR_CARD,
-                22,
-                PhoneUi.COLOR_BLUE_BRIGHT
-            )
-            setPadding(dp(14), dp(10), dp(10), dp(10))
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP
-            ).apply {
-                leftMargin = dp(10)
-                rightMargin = dp(10)
-                topMargin = dp(8)
-            }
-        }
-        previewTitleText = TextView(this).apply {
-            text = "Route preview"
-            setTextColor(PhoneUi.COLOR_TEXT.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            includeFontPadding = false
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        previewCard.addView(previewTitleText)
-        previewPillText = TextView(this).apply {
-            text = "Loading..."
-            setTextColor("#FFFFFF".toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-            gravity = Gravity.CENTER
-            maxLines = 1
-            includeFontPadding = false
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = PhoneUi.roundedBackground(
-                this@PhoneNavigationActivity,
-                PhoneUi.COLOR_BLUE,
-                18,
-                PhoneUi.COLOR_BLUE_LIGHT
-            )
-        }
-        previewCard.addView(previewPillText)
-        previewChromeHost.addView(previewCard)
         root.addView(
             previewChromeHost,
             FrameLayout.LayoutParams(
@@ -330,7 +335,40 @@ class PhoneNavigationActivity : ComponentActivity() {
         })
 
         idleChrome.setMapMode(isMap3D)
+        parseDestinationIntent(intent)
         requestLocationPermissionsIfNeeded()
+        requestNotificationPermissionIfNeeded()
+        launchPendingDestination()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        parseDestinationIntent(intent)
+        launchPendingDestination()
+    }
+
+    private fun parseDestinationIntent(intent: Intent?) {
+        if (intent == null) return
+        val lat = intent.getDoubleExtra(EXTRA_DEST_LAT, Double.NaN)
+        val lon = intent.getDoubleExtra(EXTRA_DEST_LON, Double.NaN)
+        if (lat.isNaN() || lon.isNaN()) return
+        val title = intent.getStringExtra(EXTRA_DEST_TITLE)
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: "Destination"
+        pendingIntentDestination = PlaceCandidate(
+            id = "intent:$lat,$lon",
+            title = title,
+            subtitle = "",
+            location = GeoPoint(lat, lon)
+        )
+    }
+
+    private fun launchPendingDestination() {
+        val destination = pendingIntentDestination ?: return
+        pendingIntentDestination = null
+        controller.routeToPlaceWhenLocationReady(destination)
     }
 
     private fun applyInsets(view: View) {
@@ -376,8 +414,20 @@ class PhoneNavigationActivity : ComponentActivity() {
         }
     }
 
-    private fun showBottomSheet(sheet: View) {
+    private fun showBottomSheet(sheet: View, trackPreviewInset: Boolean = false) {
         sheetLayer.removeAllViews()
+        if (trackPreviewInset) {
+            sheet.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+                val layerHeight = sheetLayer.height
+                if (layerHeight > 0 && view.height > 0) {
+                    val measuredInset = (layerHeight - view.top).coerceAtLeast(0)
+                    if (measuredInset > 0 && measuredInset != previewBottomInsetPx) {
+                        previewBottomInsetPx = measuredInset
+                        if (previewDestination != null) refitPreviewCameraForInsets()
+                    }
+                }
+            }
+        }
         sheetLayer.addView(
             sheet,
             FrameLayout.LayoutParams(
@@ -392,6 +442,7 @@ class PhoneNavigationActivity : ComponentActivity() {
         sheetLayer.removeAllViews()
         placeSheetToken++
         reverseJob?.cancel()
+        nearbyJob?.cancel()
         activePinCandidate = null
         engine.clearPhoneDroppedPin()
     }
@@ -403,7 +454,7 @@ class PhoneNavigationActivity : ComponentActivity() {
         token: Int = placeSheetToken
     ) {
         activePinCandidate = candidate
-        val sheet = PhonePlaceSheet(this, settingsManager).build(
+        val sheet = PlaceDetailsSheet(this, settingsManager).build(
             candidate = candidate,
             onDirections = {
                 dismissSheet()
@@ -427,6 +478,11 @@ class PhoneNavigationActivity : ComponentActivity() {
         val poi = engine.queryPhonePoi(tapPoint, touchRadiusPx)
         val token = ++placeSheetToken
         reverseJob?.cancel()
+        nearbyJob?.cancel()
+        val fallbackCandidate: PlaceCandidate
+        val fallbackCategory: String?
+        val fallbackMetadata: Map<String, String>
+        val fallbackPinPoint: GeoPoint
         if (poi != null) {
             val pinPoint = poi.location ?: tapPoint
             val title = poi.name.ifBlank { poi.category.ifBlank { "Place" } }
@@ -439,13 +495,10 @@ class PhoneNavigationActivity : ComponentActivity() {
             engine.showPhoneDroppedPin(pinPoint)
             val category = poi.category.ifBlank { null }
             showPlaceSheet(candidate, category = category, metadata = poi.details, token = token)
-            val needsAddress = poi.subtitle.isBlank() ||
-                poi.details.keys.none { key ->
-                    key == "Street" || key == "House number" || key == "City" || key == "State"
-                }
-            if (needsAddress) {
-                enrichWithReverseGeocode(candidate, category, poi.details, pinPoint, token)
-            }
+            fallbackCandidate = candidate
+            fallbackCategory = category
+            fallbackMetadata = poi.details
+            fallbackPinPoint = pinPoint
         } else {
             val coords = PhoneUi.formatCoords(tapPoint.latitude, tapPoint.longitude)
             val candidate = PlaceCandidate(
@@ -456,7 +509,43 @@ class PhoneNavigationActivity : ComponentActivity() {
             )
             engine.showPhoneDroppedPin(tapPoint)
             showPlaceSheet(candidate, token = token)
-            enrichDroppedPin(candidate, tapPoint, token)
+            fallbackCandidate = candidate
+            fallbackCategory = null
+            fallbackMetadata = emptyMap()
+            fallbackPinPoint = tapPoint
+        }
+        // Overpass runs once per explicit tap or long press, never while driving.
+        nearbyJob = previewScope.launch {
+            val nearby = nearbyPlaceLookup.lookup(tapPoint)
+            if (token != placeSheetToken) return@launch
+            if (nearby != null) {
+                engine.showPhoneDroppedPin(tapPoint)
+                showPlaceSheet(
+                    candidate = nearby.candidate.copy(location = tapPoint),
+                    category = nearby.category,
+                    metadata = nearby.metadata,
+                    token = token
+                )
+                return@launch
+            }
+            if (poi != null) {
+                val needsAddress = fallbackCandidate.subtitle.isBlank() ||
+                    fallbackMetadata.keys.none { key ->
+                        key == "Street" || key == "House number" ||
+                            key == "City" || key == "State"
+                    }
+                if (needsAddress) {
+                    enrichWithReverseGeocode(
+                        fallbackCandidate,
+                        fallbackCategory,
+                        fallbackMetadata,
+                        fallbackPinPoint,
+                        token
+                    )
+                }
+            } else {
+                enrichDroppedPin(fallbackCandidate, tapPoint, token)
+            }
         }
     }
 
@@ -501,24 +590,65 @@ class PhoneNavigationActivity : ComponentActivity() {
         }
     }
 
-    private fun openPreviewOverMap(candidate: PlaceCandidate) {
+    private fun showSearchSelectedPlaceOnMap(candidate: PlaceCandidate) {
+        previewJob?.cancel()
+        dismissSheet()
+        val token = ++placeSheetToken
+        engine.showPhoneDroppedPin(candidate.location)
+        engine.centerPhoneMapOn(candidate.location)
+        showPlaceSheet(candidate, token = token)
+        nearbyJob = previewScope.launch {
+            val nearby = nearbyPlaceLookup.lookup(candidate.location)
+            if (token != placeSheetToken) return@launch
+            if (nearby != null && namesMatch(candidate.title, nearby.candidate.title)) {
+                val merged = nearby.candidate.copy(
+                    title = candidate.title.ifBlank { nearby.candidate.title },
+                    subtitle = nearby.candidate.subtitle.ifBlank { candidate.subtitle },
+                    location = candidate.location
+                )
+                showPlaceSheet(
+                    candidate = merged,
+                    category = nearby.category,
+                    metadata = nearby.metadata,
+                    token = token
+                )
+            } else if (candidate.subtitle.isBlank()) {
+                enrichDroppedPin(candidate, candidate.location, token)
+            }
+        }
+    }
+
+    private fun namesMatch(first: String, second: String): Boolean {
+        val a = first.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+        val b = second.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+        return a.isNotBlank() && b.isNotBlank() && (a == b || a.contains(b) || b.contains(a))
+    }
+
+    private fun startWalkBack() {
+        val parked = settingsManager.parkedLocation ?: return
+        openPreviewOverMap(parked, travelMode = "Walk")
+    }
+
+    private fun openPreviewOverMap(candidate: PlaceCandidate, travelMode: String = "Drive") {
         dismissSheet()
         previewJob?.cancel()
         previewDestination = candidate
         previewOptions = emptyList()
         previewRawPlans = emptyList()
         previewSelectedIndex = 0
-        previewTravelMode = "Drive"
-        previewAvoidHighways = false
-        previewAvoidTolls = false
+        previewStops = emptyList()
+        previewTopInsetPx = 0
+        previewBottomInsetPx = 0
+        previewTravelMode = travelMode
+        previewAvoidHighways = settingsManager.avoidHighwaysEnabled
+        previewAvoidTolls = settingsManager.avoidTollsEnabled
+        previewReverseEndpoints = false
         previewError = null
         previewLoading = true
         idleChrome.view.visibility = View.GONE
         speedReadoutHost.visibility = View.VISIBLE
         hud.view.visibility = View.GONE
         previewChromeHost.visibility = View.VISIBLE
-        previewTitleText.text = candidate.title.ifBlank { "Route preview" }
-        previewPillText.text = "Loading..."
         renderPreviewSheet()
         requestPreview(candidate)
     }
@@ -529,9 +659,15 @@ class PhoneNavigationActivity : ComponentActivity() {
         previewDestination = null
         previewOptions = emptyList()
         previewRawPlans = emptyList()
+        previewSelectedIndex = 0
+        previewStops = emptyList()
+        previewTopInsetPx = 0
+        previewBottomInsetPx = 0
         previewLoading = false
         previewError = null
+        previewReverseEndpoints = false
         previewChromeHost.visibility = View.GONE
+        previewChromeHost.removeAllViews()
         engine.clearPhoneRoutePreview(resetCamera = true)
         dismissSheet()
         if (lastHudState?.navigating == true) {
@@ -547,70 +683,60 @@ class PhoneNavigationActivity : ComponentActivity() {
         }
     }
 
-    private fun buildPreviewExclude(): String? {
-        val parts = mutableListOf<String>()
-        if (previewAvoidHighways) parts.add("motorway")
-        if (previewAvoidTolls) parts.add("toll")
-        return parts.takeIf { it.isNotEmpty() }?.joinToString(",")
-    }
-
     private fun requestPreview(candidate: PlaceCandidate) {
         previewLoading = true
         previewError = null
         previewJob?.cancel()
         renderPreviewSheet()
-        val origin = controller.currentGeoPoint()
-        val exclude = buildPreviewExclude()
+        val currentPoint = controller.currentGeoPoint()
+        val origin = if (previewReverseEndpoints) candidate.location else currentPoint
+        val destinationPoint = if (previewReverseEndpoints) currentPoint else candidate.location
+        val stopPoints = if (previewReverseEndpoints) {
+            previewStops.map { it.location }.reversed()
+        } else {
+            previewStops.map { it.location }
+        }
+        val avoidHighways = settingsManager.avoidHighwaysEnabled
+        val avoidTolls = settingsManager.avoidTollsEnabled
         previewJob = previewScope.launch {
             val result = withContext(Dispatchers.IO) {
-                var plans = previewRouteProvider.calculateRoutePlans(
+                previewRouteProvider.calculateRoutePlans(
                     origin = origin,
-                    destination = candidate.location,
+                    destination = destinationPoint,
                     alternatives = true,
-                    exclude = exclude
+                    avoidTolls = avoidTolls,
+                    avoidHighways = avoidHighways,
+                    travelMode = previewTravelMode,
+                    stops = stopPoints
                 )
-                if (plans.isFailure && exclude != null) {
-                    plans = previewRouteProvider.calculateRoutePlans(
-                        origin = origin,
-                        destination = candidate.location,
-                        alternatives = true,
-                        exclude = null
-                    )
-                }
-                if (plans.isFailure) {
-                    val distMeters = FloatArray(1)
-                    Location.distanceBetween(
-                        origin.latitude,
-                        origin.longitude,
-                        candidate.location.latitude,
-                        candidate.location.longitude,
-                        distMeters
-                    )
-                    val meters = max(50.0, distMeters[0].toDouble())
-                    val fallback = RoutePlan(
-                        waypoints = listOf(origin, candidate.location),
-                        distanceMeters = meters,
-                        durationSeconds = meters / 13.4,
-                        steps = emptyList()
-                    )
-                    Result.success(listOf(fallback))
-                } else {
-                    plans
-                }
             }
             if (previewDestination !== candidate) return@launch
             result.onSuccess { plans ->
-                previewRawPlans = plans
-                previewError = null
-                rebuildPreviewOptions()
-                applyPreviewRouteToMap()
+                val fullPlans = plans.filter { plan ->
+                    plan.waypoints.size >= 2 &&
+                        plan.steps.isNotEmpty() &&
+                        plan.distanceMeters > 0.0 &&
+                        plan.durationSeconds > 0.0
+                }
+                if (fullPlans.isEmpty()) {
+                    previewRawPlans = emptyList()
+                    previewOptions = emptyList()
+                    previewError = "No route found"
+                    engine.clearPhoneRoutePreview(resetCamera = false)
+                } else {
+                    previewRawPlans = fullPlans
+                    previewError = null
+                    previewSelectedIndex = 0
+                    rebuildPreviewOptions()
+                    applyPreviewRouteToMap()
+                }
             }.onFailure { err ->
                 previewRawPlans = emptyList()
                 previewOptions = emptyList()
                 previewError = err.message ?: "Could not load route"
+                engine.clearPhoneRoutePreview(resetCamera = false)
             }
             previewLoading = false
-            updatePreviewChromePill()
             renderPreviewSheet()
         }
     }
@@ -621,17 +747,14 @@ class PhoneNavigationActivity : ComponentActivity() {
     }
 
     private fun planToOption(plan: RoutePlan, index: Int): PhoneRouteOption {
-        val seconds = when (previewTravelMode) {
-            "Bike" -> if (plan.distanceMeters > 0.0) plan.distanceMeters / 4.17 else 0.0
-            "Walk" -> if (plan.distanceMeters > 0.0) plan.distanceMeters / 1.39 else 0.0
-            else -> plan.durationSeconds
-        }
+        val seconds = plan.durationSeconds
         val minutes = max(1, (seconds / 60.0).roundToInt())
         val durationText = formatDurationText(minutes)
         val etaText = formatEtaClock(seconds)
         val distanceText = formatDistanceText(plan.distanceMeters)
         val title = when {
             index > 0 -> "Alternate route ${index + 1}"
+            previewStops.isNotEmpty() -> "Route with stops"
             previewTravelMode == "Bike" -> "Bike route"
             previewTravelMode == "Walk" -> "Walking route"
             else -> "Fastest route"
@@ -642,232 +765,242 @@ class PhoneNavigationActivity : ComponentActivity() {
             distanceText = distanceText,
             waypoints = plan.waypoints,
             durationText = durationText,
-            steps = plan.steps
+            steps = plan.steps,
+            durationSeconds = seconds
         )
     }
 
-    private fun applyPreviewRouteToMap() {
-        val option = previewOptions.getOrNull(previewSelectedIndex) ?: return
-        if (option.waypoints.size >= 2) {
-            engine.showPhoneRoutePreview(option.waypoints)
-        }
-        updatePreviewChromePill()
+    private fun applyPreviewRouteToMap(fitCamera: Boolean = true) {
+        val routes = previewOptions.map { option -> option.waypoints }
+        if (routes.getOrNull(previewSelectedIndex)?.size ?: 0 < 2) return
+        engine.showPhoneRoutePreviewRoutes(
+            routes = routes,
+            selectedIndex = previewSelectedIndex,
+            fitCamera = fitCamera,
+            topInsetPx = previewTopInsetPx,
+            bottomInsetPx = previewBottomInsetPx
+        )
     }
 
-    private fun updatePreviewChromePill() {
-        val option = previewOptions.getOrNull(previewSelectedIndex)
-        previewPillText.text = when {
-            previewLoading && option == null -> "Loading..."
-            option != null -> listOf(
-                option.durationText.ifBlank { option.etaText },
-                option.distanceText
-            ).filter { it.isNotBlank() }.joinToString(" • ")
-            else -> "No route"
+    private fun refitPreviewCameraForInsets() {
+        if (previewDestination == null) return
+        if (previewOptions.isEmpty() || previewRawPlans.isEmpty()) return
+        applyPreviewRouteToMap(fitCamera = true)
+    }
+
+    private fun renderPreviewChrome(destination: PlaceCandidate) {
+        val dp = { value: Int -> PhoneUi.dp(this, value) }
+        previewChromeHost.removeAllViews()
+        val destTitle = destination.title.ifBlank { "Destination" }
+        val destSubtitle = destination.subtitle.ifBlank {
+            PhoneUi.formatCoords(
+                destination.location.latitude,
+                destination.location.longitude
+            )
         }
+        val originTitle = if (previewReverseEndpoints) destTitle else "Your location"
+        val originSubtitle = if (previewReverseEndpoints) destSubtitle else "Current location"
+        val destinationTitle = if (previewReverseEndpoints) "Your location" else destTitle
+        val destinationSubtitle = if (previewReverseEndpoints) "Current location" else destSubtitle
+        val orderedStops = if (previewReverseEndpoints) previewStops.reversed() else previewStops
+        val stopItems = orderedStops.map { stop ->
+            RoutePreviewSheet.StopItem(
+                title = stop.title.ifBlank { "Stop" },
+                subtitle = stop.subtitle.ifBlank {
+                    PhoneUi.formatCoords(stop.location.latitude, stop.location.longitude)
+                }
+            )
+        }
+        val topCard = RoutePreviewSheet(this).buildTopCard(
+            originTitle = originTitle,
+            originSubtitle = originSubtitle,
+            destinationTitle = destinationTitle,
+            destinationSubtitle = destinationSubtitle,
+            onBack = { closePreviewOverMap() },
+            onSwap = {
+                previewReverseEndpoints = !previewReverseEndpoints
+                renderPreviewChrome(destination)
+                requestPreview(destination)
+            },
+            onOverflow = { anchor -> showPreviewOverflow(anchor) },
+            stops = stopItems
+        )
+        topCard.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            val measuredInset = view.bottom
+            if (measuredInset > 0 && measuredInset != previewTopInsetPx) {
+                previewTopInsetPx = measuredInset
+                if (previewDestination != null) refitPreviewCameraForInsets()
+            }
+        }
+        previewChromeHost.addView(
+            topCard,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            ).apply {
+                leftMargin = dp(10)
+                rightMargin = dp(10)
+                topMargin = dp(8)
+            }
+        )
+    }
+
+    private fun showPreviewOverflow(anchor: View) {
+        val destination = previewDestination ?: return
+        val popup = PopupMenu(this, anchor)
+        popup.menu.add(0, 1, 0, "Avoid highways").apply {
+            isCheckable = true
+            isChecked = settingsManager.avoidHighwaysEnabled
+        }
+        popup.menu.add(0, 2, 1, "Avoid tolls").apply {
+            isCheckable = true
+            isChecked = settingsManager.avoidTollsEnabled
+        }
+        popup.menu.add(0, 3, 2, "Clear preview")
+        if (previewStops.isNotEmpty()) {
+            popup.menu.add(0, 4, 3, "Clear stops")
+        }
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> {
+                    previewAvoidHighways = !settingsManager.avoidHighwaysEnabled
+                    settingsManager.avoidHighwaysEnabled = previewAvoidHighways
+                    requestPreview(destination)
+                    true
+                }
+                2 -> {
+                    previewAvoidTolls = !settingsManager.avoidTollsEnabled
+                    settingsManager.avoidTollsEnabled = previewAvoidTolls
+                    requestPreview(destination)
+                    true
+                }
+                3 -> {
+                    closePreviewOverMap()
+                    true
+                }
+                4 -> {
+                    previewStops = emptyList()
+                    previewOptions = emptyList()
+                    previewRawPlans = emptyList()
+                    previewSelectedIndex = 0
+                    requestPreview(destination)
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
     }
 
     private fun renderPreviewSheet() {
         val destination = previewDestination ?: return
-        val dp = { value: Int -> PhoneUi.dp(this, value) }
-        val sheet = PhoneUi.bottomSheetCard(this).apply { isClickable = true }
-        sheet.addView(PhoneUi.handleView(this))
-        sheet.addView(
-            previewHeader(
-                title = destination.title.ifBlank { "Route preview" },
-                subtitle = destination.subtitle,
-                onClose = { closePreviewOverMap() }
-            )
+        renderPreviewChrome(destination)
+        val sheet = RoutePreviewSheet(this).buildBottomSheet(
+            modes = previewModes.map { mode ->
+                RoutePreviewSheet.ModeItem(
+                    label = if (mode == "Bike") "Cycle" else mode,
+                    value = mode
+                )
+            },
+            selectedMode = previewTravelMode,
+            options = previewOptions,
+            selectedIndex = previewSelectedIndex,
+            loading = previewLoading,
+            error = previewError,
+            onModeSelected = { mode ->
+                if (previewTravelMode != mode) {
+                    previewTravelMode = mode
+                    previewOptions = emptyList()
+                    previewRawPlans = emptyList()
+                    previewSelectedIndex = 0
+                    requestPreview(destination)
+                }
+            },
+            onSelectRoute = { index ->
+                if (previewSelectedIndex != index && index in previewOptions.indices) {
+                    previewSelectedIndex = index
+                    applyPreviewRouteToMap(fitCamera = true)
+                    renderPreviewSheet()
+                }
+            },
+            onClose = { closePreviewOverMap() },
+            onStart = { startPreviewRoute() },
+            onAddStops = { openStopPicker() }
         )
+        showBottomSheet(sheet, trackPreviewInset = true)
+    }
 
-        val screenHeight = resources.displayMetrics.heightPixels
-        val scrollHeight = (screenHeight * 0.34f).toInt().coerceAtLeast(dp(170))
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                scrollHeight
-            )
-            isFillViewport = false
+    private fun openStopPicker() {
+        if (previewDestination == null) return
+        if (previewStops.size >= maxPreviewStops) {
+            Toast.makeText(
+                this,
+                "Maximum $maxPreviewStops stops",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
         }
-        val body = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, dp(2))
-        }
-        scroll.addView(body)
+        val origin = controller.currentGeoPoint()
+        stopPickerLauncher.launch(
+            Intent(this, PhoneSearchActivity::class.java)
+                .putExtra(PhoneSearchActivity.EXTRA_ORIGIN_LAT, origin.latitude)
+                .putExtra(PhoneSearchActivity.EXTRA_ORIGIN_LON, origin.longitude)
+                .putExtra(PhoneSearchActivity.EXTRA_STOP_PICKER, true)
+        )
+    }
 
-        val modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+    private fun handleStopPickerResult(data: Intent?) {
+        val destination = previewDestination ?: return
+        if (data == null || !data.getBooleanExtra(PhoneSearchActivity.EXTRA_STOP_PICKER, false)) {
+            return
         }
-        previewModes.forEach { mode ->
-            val chip = PhoneUi.chipButton(this, mode, selected = previewTravelMode == mode).apply {
-                setOnClickListener {
-                    if (previewTravelMode != mode) {
-                        previewTravelMode = mode
-                        rebuildPreviewOptions()
-                        applyPreviewRouteToMap()
-                        renderPreviewSheet()
-                    }
-                }
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(8) }
-            }
-            modeRow.addView(chip)
-        }
-        body.addView(modeRow)
-
-        val avoidRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-        }
-        val highwaysChip = PhoneUi.chipButton(
-            this,
-            "Avoid highways",
-            selected = previewAvoidHighways
-        ).apply {
-            setOnClickListener {
-                previewAvoidHighways = !previewAvoidHighways
-                requestPreview(destination)
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(8) }
-        }
-        val tollsChip = PhoneUi.chipButton(
-            this,
-            "Avoid tolls",
-            selected = previewAvoidTolls
-        ).apply {
-            setOnClickListener {
-                previewAvoidTolls = !previewAvoidTolls
-                requestPreview(destination)
-            }
-        }
-        avoidRow.addView(highwaysChip)
-        avoidRow.addView(tollsChip)
-        body.addView(avoidRow)
-
-        if (previewLoading && previewOptions.isEmpty()) {
-            body.addView(
-                PhoneUi.listRow(this, "Finding route...", "Checking the best way there")
-            )
-        } else if (previewOptions.isEmpty()) {
-            body.addView(
-                PhoneUi.listRow(
-                    this,
-                    "No route found",
-                    previewError ?: "Try again"
-                )
-            )
-        } else {
-            val pillsScroll = HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(8) }
-            }
-            val pillsRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            previewOptions.forEachIndexed { index, option ->
-                val label = listOf(
-                    option.durationText.ifBlank { option.title },
-                    option.distanceText
-                ).filter { it.isNotBlank() }.joinToString(" • ")
-                val pill = PhoneUi.chipButton(
-                    this,
-                    label,
-                    selected = index == previewSelectedIndex
-                ).apply {
-                    contentDescription = option.title
-                    setOnClickListener {
-                        if (previewSelectedIndex != index) {
-                            previewSelectedIndex = index
-                            applyPreviewRouteToMap()
-                            renderPreviewSheet()
-                        }
-                    }
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { rightMargin = dp(8) }
-                }
-                pillsRow.addView(pill)
-            }
-            pillsScroll.addView(pillsRow)
-            body.addView(pillsScroll)
-
-            val selectedRoute = previewOptions.getOrNull(previewSelectedIndex)
-                ?: previewOptions.first()
-            val routeTitle = if (selectedRoute.steps.isNotEmpty()) {
-                "${selectedRoute.title} • ETA ${selectedRoute.etaText} • ${selectedRoute.steps.size} steps"
-            } else {
-                "${selectedRoute.title} • ETA ${selectedRoute.etaText}"
-            }
-            body.addView(PhoneUi.sectionLabel(this, routeTitle))
-
-            if (selectedRoute.steps.isNotEmpty()) {
-                selectedRoute.steps.forEachIndexed { index, step ->
-                    body.addView(stepRow(index + 1, step.instruction, step.distanceMeters))
-                }
-            } else {
-                body.addView(
-                    PhoneUi.listRow(
-                        this,
-                        "Direct route",
-                        "Follow the map to the destination"
-                    )
-                )
-            }
-        }
-        sheet.addView(scroll)
-
-        val goRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-        }
-        val goButton = PhoneUi.pillButton(this, "Go", accent = true).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setOnClickListener { startPreviewRoute() }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(50)
-            )
-        }
-        val hasRoutes = previewOptions.isNotEmpty() && !previewLoading
-        goButton.isEnabled = hasRoutes
-        goButton.alpha = if (hasRoutes) 1f else 0.45f
-        goRow.addView(goButton)
-        sheet.addView(goRow)
-
-        showBottomSheet(sheet)
+        val title = data.getStringExtra(PhoneSearchActivity.EXTRA_TITLE) ?: return
+        val subtitle = data.getStringExtra(PhoneSearchActivity.EXTRA_SUBTITLE).orEmpty()
+        val lat = data.getDoubleExtra(PhoneSearchActivity.EXTRA_LAT, Double.NaN)
+        val lon = data.getDoubleExtra(PhoneSearchActivity.EXTRA_LON, Double.NaN)
+        if (lat.isNaN() || lon.isNaN()) return
+        if (previewStops.size >= maxPreviewStops) return
+        val stop = PlaceCandidate(
+            id = title,
+            title = title,
+            subtitle = subtitle,
+            location = GeoPoint(lat, lon)
+        )
+        previewStops = previewStops + stop
+        previewOptions = emptyList()
+        previewRawPlans = emptyList()
+        previewSelectedIndex = 0
+        requestPreview(destination)
     }
 
     private fun startPreviewRoute() {
         val destination = previewDestination ?: return
-        val option = previewOptions.getOrNull(previewSelectedIndex) ?: return
-        if (option.waypoints.size < 2) return
+        val plan = previewRawPlans.getOrNull(previewSelectedIndex) ?: return
+        if (plan.waypoints.size < 2 ||
+            plan.steps.isEmpty() ||
+            plan.distanceMeters <= 0.0 ||
+            plan.durationSeconds <= 0.0
+        ) return
         previewJob?.cancel()
         previewJob = null
         previewDestination = null
         previewOptions = emptyList()
         previewRawPlans = emptyList()
+        previewStops = emptyList()
+        previewTopInsetPx = 0
+        previewBottomInsetPx = 0
         previewLoading = false
+        previewReverseEndpoints = false
         previewChromeHost.visibility = View.GONE
+        previewChromeHost.removeAllViews()
         engine.clearPhoneRoutePreview(resetCamera = false)
         dismissSheet()
-        controller.routeToPlace(destination, precomputedWaypoints = option.waypoints)
+        // Always pass the selected plan, including stops and reversed endpoint order.
+        controller.routeToPlace(
+            candidate = destination,
+            precomputedPlan = plan
+        )
     }
 
     private fun previewHeader(
@@ -1059,13 +1192,7 @@ class PhoneNavigationActivity : ComponentActivity() {
             actionRow.addView(
                 PhoneUi.pillButton(this, "Save here", accent = true).apply {
                     setOnClickListener {
-                        val point = controller.currentGeoPoint()
-                        settingsManager.parkedLocation = PlaceCandidate(
-                            id = "parked",
-                            title = "Parked car",
-                            subtitle = PhoneUi.formatCoords(point.latitude, point.longitude),
-                            location = point
-                        )
+                        controller.saveParkedCarHere()
                         Toast.makeText(
                             this@PhoneNavigationActivity,
                             "Parked car saved",
@@ -1089,7 +1216,7 @@ class PhoneNavigationActivity : ComponentActivity() {
             actionRow.addView(
                 PhoneUi.pillButton(this, "Clear").apply {
                     setOnClickListener {
-                        settingsManager.parkedLocation = null
+                        controller.clearParkedCar()
                         dismissSheet()
                     }
                     layoutParams = LinearLayout.LayoutParams(
@@ -1169,16 +1296,35 @@ class PhoneNavigationActivity : ComponentActivity() {
                     return true
                 }
 
+                override fun onLongPress(e: MotionEvent) {
+                    if (sheetLayer.childCount > 0) {
+                        dismissSheet()
+                        return
+                    }
+                    if (lastHudState?.navigating == true) return
+                    if (previewDestination != null) return
+                    handleMapTap(e.x, e.y)
+                }
+
                 override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    if (previewDestination != null) {
+                        val alternateIndex = engine.findPhonePreviewRouteIndexAt(e.x, e.y)
+                        if (alternateIndex != null &&
+                            alternateIndex != previewSelectedIndex &&
+                            alternateIndex in previewOptions.indices
+                        ) {
+                            previewSelectedIndex = alternateIndex
+                            applyPreviewRouteToMap(fitCamera = false)
+                            renderPreviewSheet()
+                        }
+                        return true
+                    }
                     if (sheetLayer.childCount > 0) {
                         dismissSheet()
                         return true
                     }
                     if (lastHudState?.navigating == true) {
                         engine.handleSurfaceClick(e.x, e.y)
-                        return true
-                    }
-                    if (previewDestination != null) {
                         return true
                     }
                     handleMapTap(e.x, e.y)
@@ -1225,19 +1371,16 @@ class PhoneNavigationActivity : ComponentActivity() {
             subtitle = subtitle,
             location = GeoPoint(lat, lon)
         )
+        if (data.getBooleanExtra(PhoneSearchActivity.EXTRA_SHOW_PLACE, false)) {
+            showSearchSelectedPlaceOnMap(candidate)
+            return
+        }
         if (data.getBooleanExtra(PhoneSearchActivity.EXTRA_RETURN_PREVIEW, false)) {
             openPreviewOverMap(candidate)
             return
         }
-        val lats = data.getDoubleArrayExtra(PhoneSearchActivity.EXTRA_WP_LATS)
-        val lons = data.getDoubleArrayExtra(PhoneSearchActivity.EXTRA_WP_LONS)
-        val waypoints = if (lats != null && lons != null && lats.size >= 2 && lats.size == lons.size) {
-            lats.indices.map { GeoPoint(lats[it], lons[it]) }
-        } else {
-            null
-        }
         dismissSheet()
-        controller.routeToPlace(candidate, precomputedWaypoints = waypoints)
+        controller.routeToPlace(candidate)
     }
 
     private fun hasLocationPermission(): Boolean {
@@ -1262,10 +1405,23 @@ class PhoneNavigationActivity : ComponentActivity() {
         )
     }
 
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        ) return
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     override fun onResume() {
         super.onResume()
         controller.start()
         idleChrome.setMapMode(isMap3D)
+        idleChrome.setParkedCarAvailable(
+            settingsManager.parkedCarPinEnabled && settingsManager.parkedLocation != null
+        )
     }
 
     override fun onPause() {
@@ -1282,8 +1438,15 @@ class PhoneNavigationActivity : ComponentActivity() {
         engine.setPhonePuckAnchorListener(null)
         engine.setPhonePuckBitmapProvider(null)
         engine.setPhoneRouteArrowBitmapProvider(null)
+        cameraCard.release()
         controller.destroy()
         engine.destroy()
         super.onDestroy()
+    }
+
+    companion object {
+        const val EXTRA_DEST_LAT = "nav_dest_lat"
+        const val EXTRA_DEST_LON = "nav_dest_lon"
+        const val EXTRA_DEST_TITLE = "nav_dest_title"
     }
 }

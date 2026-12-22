@@ -6,7 +6,8 @@ enum class AlertType {
     RAILROAD_CROSSING,
     TRAFFIC_FLOW,
     LIGHT_TRAFFIC,
-    HAZARD
+    HAZARD,
+    ROAD_ALERT
 }
 
 interface AlertEngine {

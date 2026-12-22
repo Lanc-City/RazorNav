@@ -2,6 +2,7 @@ package com.example.razornav.map
 
 import android.graphics.Rect
 import com.example.razornav.routing.GeoPoint
+import com.example.razornav.routing.JunctionCloseUpState
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
@@ -81,7 +82,8 @@ class RazorNavCameraController {
     fun computeWazeTargets(
         speedMps: Float,
         distanceToNextManeuverMeters: Double?,
-        isNavigating: Boolean
+        isNavigating: Boolean,
+        junctionCloseUpState: JunctionCloseUpState = JunctionCloseUpState()
     ): Pair<Double, Double> {
         val speedMph = max(0.0, speedMps.toDouble() * MPS_TO_MPH)
         val zoomBoost = if (isWidescreenDisplay()) WIDESCREEN_ZOOM_BOOST else 0.0
@@ -123,6 +125,17 @@ class RazorNavCameraController {
             TILT_DRIVING + tiltBoost
         }
 
+        val junctionCloseUpActive = junctionCloseUpState.active &&
+            isNavigating && isFollowingUser && is3DEnabled
+        fun finishTargets(zoom: Double, tilt: Double): Pair<Double, Double> {
+            val clampedZoom = zoom.coerceIn(MIN_ZOOM, maxNavZoom)
+            val clampedTilt = if (is3DEnabled) tilt.coerceIn(0.0, MAX_TILT) else 0.0
+            if (!junctionCloseUpActive) return clampedZoom to clampedTilt
+            val closeUpZoom = (clampedZoom + JUNCTION_CLOSE_UP_ZOOM_BOOST)
+                .coerceIn(MIN_ZOOM, maxNavZoom)
+            return closeUpZoom to JUNCTION_CLOSE_UP_TILT.coerceIn(0.0, MAX_TILT)
+        }
+
         val maneuverDistance = distanceToNextManeuverMeters
         val inManeuverZone = isNavigating &&
                 maneuverDistance != null &&
@@ -130,7 +143,7 @@ class RazorNavCameraController {
         if (!inManeuverZone) {
             val targetZoom = baseZoom.coerceIn(MIN_ZOOM, maxNavZoom)
             val targetTilt = if (is3DEnabled) baseTilt.coerceIn(0.0, MAX_TILT) else 0.0
-            return targetZoom to targetTilt
+            return finishTargets(targetZoom, targetTilt)
         }
 
         val closeness = 1.0 - (maneuverDistance!! / MANEUVER_PUNCH_DISTANCE_M).coerceIn(0.0, 1.0)
@@ -144,8 +157,7 @@ class RazorNavCameraController {
         val targetZoom = lerp(baseZoom, maneuverZoom, strength)
         val targetTilt = lerp(baseTilt, maneuverTilt, strength)
 
-        return targetZoom.coerceIn(MIN_ZOOM, maxNavZoom) to
-                targetTilt.coerceIn(0.0, MAX_TILT)
+        return finishTargets(targetZoom, targetTilt)
     }
 
     fun computePadding(): CameraPaddingInsets {
@@ -327,6 +339,8 @@ class RazorNavCameraController {
         const val ZOOM_MANEUVER: Double = 18.2
         const val ZOOM_MANEUVER_PHONE: Double = 16.2
         const val ZOOM_MANEUVER_WIDESCREEN: Double = 19.2
+        const val JUNCTION_CLOSE_UP_ZOOM_BOOST: Double = 1.2
+        const val JUNCTION_CLOSE_UP_TILT: Double = 46.0
         const val TILT_STOPPED: Double = 45.0
         const val TILT_DRIVING: Double = 57.0
         const val TILT_MANEUVER: Double = 48.0

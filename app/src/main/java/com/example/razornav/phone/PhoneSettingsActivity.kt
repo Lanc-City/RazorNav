@@ -65,7 +65,13 @@ class PhoneSettingsActivity : ComponentActivity() {
         SettingsSection(
             "navigation",
             "Navigation",
-            "Guidance, cameras, road alerts",
+            "Guidance, cameras, close-ups",
+            PhoneSettingsIcon.NAVIGATION
+        ),
+        SettingsSection(
+            "alerts",
+            "Road alerts",
+            "Live Waze reports, police, hazards, cameras, traffic",
             PhoneSettingsIcon.NAVIGATION
         ),
         SettingsSection(
@@ -525,6 +531,146 @@ class PhoneSettingsActivity : ComponentActivity() {
             }
 
             "navigation" -> {
+                addSwitchRow(
+                    container = container,
+                    title = "Avoid tolls",
+                    subtitle = "Prefer toll-free roads when routing.",
+                    checked = settingsManager.avoidTollsEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.avoidTollsEnabled = enabled
+                    render()
+                }
+
+                addSwitchRow(
+                    container = container,
+                    title = "Avoid highways",
+                    subtitle = "Prefer local and secondary roads over interstates.",
+                    checked = settingsManager.avoidHighwaysEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.avoidHighwaysEnabled = enabled
+                    render()
+                }
+
+                addSwitchRow(
+                    container = container,
+                    title = "Next-turn notification",
+                    subtitle = "Show the next turn in a notification while you drive. Turned off, Android still shows one small silent line while RazorNav is guiding you.",
+                    checked = settingsManager.turnNotificationEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.turnNotificationEnabled = enabled
+                    render()
+                }
+
+                addSwitchRow(
+                    container = container,
+                    title = "Lane guidance",
+                    subtitle = "Highlight which lanes to use before turns, forks, and exits.",
+                    checked = settingsManager.laneGuidanceEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.laneGuidanceEnabled = enabled
+                    render()
+                }
+
+                val speedCamerasEnabled = settingsManager.speedCamerasEnabled
+                addSwitchRow(
+                    container = container,
+                    title = "Speed cameras",
+                    subtitle = "Show fixed speed cameras on the map and warn ahead.",
+                    checked = speedCamerasEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.speedCamerasEnabled = enabled
+                    render()
+                }
+
+                val redLightCamerasEnabled = settingsManager.redLightCamerasEnabled
+                addSwitchRow(
+                    container = container,
+                    title = "Red-light cameras",
+                    subtitle = "Show red-light cameras on the map and warn ahead.",
+                    checked = redLightCamerasEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.redLightCamerasEnabled = enabled
+                    render()
+                }
+
+                val anyCameraAlertsEnabled = speedCamerasEnabled || redLightCamerasEnabled
+                val speedCameraVoiceEnabled = settingsManager.speedCameraVoiceEnabled
+                addSwitchRow(
+                    container = container,
+                    title = "Speed camera voice alerts",
+                    subtitle = "Speak a warning when approaching a speed camera.",
+                    checked = speedCameraVoiceEnabled && anyCameraAlertsEnabled,
+                    enabled = anyCameraAlertsEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    if (settingsManager.speedCamerasEnabled || settingsManager.redLightCamerasEnabled) {
+                        settingsManager.speedCameraVoiceEnabled = enabled
+                    }
+                    render()
+                }
+
+                val junctionCloseUps = settingsManager.isJunctionCloseUpsEnabled
+                addSwitchRow(
+                    container = container,
+                    title = "Exit & ramp close-ups",
+                    subtitle = "Zoom in smoothly at highway exits, forks, and ramps.",
+                    checked = junctionCloseUps,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.isJunctionCloseUpsEnabled = enabled
+                    render()
+                }
+
+                addSwitchRow(
+                    container = container,
+                    title = "Stop signs & traffic lights",
+                    subtitle = "Show stop sign and traffic signal pins on the map.",
+                    checked = settingsManager.intersectionIconsEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.intersectionIconsEnabled = enabled
+                    render()
+                }
+
+                addSwitchRow(
+                    container = container,
+                    title = "Roundabout exit numbers",
+                    subtitle = "Show exit numbers and roundabout icons on turns.",
+                    checked = settingsManager.roundaboutDiagramsEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.roundaboutDiagramsEnabled = enabled
+                    render()
+                }
+
+                addSwitchRow(
+                    container = container,
+                    title = "Parked car pin",
+                    subtitle = "Show the parking spot you save on the map.",
+                    checked = settingsManager.parkedCarPinEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.parkedCarPinEnabled = enabled
+                    render()
+                }
+
                 val threshold = settingsManager.speedAlertThresholdMph
                 val speedAlertEnabled = settingsManager.isSpeedAlertEnabled
                 addSwitchRow(
@@ -586,51 +732,133 @@ class PhoneSettingsActivity : ComponentActivity() {
                     render()
                 }
 
+            }
+
+            "alerts" -> {
+                val liveEnabled = settingsManager.isLiveWazeReportsEnabled
                 addSwitchRow(
                     container = container,
-                    title = "Traffic Flow Alerts",
-                    subtitle = if (settingsManager.isTrafficFlowAlertEnabled) {
-                        "Alerting on heavy traffic slowdowns"
+                    title = "Live Waze reports",
+                    subtitle = if (liveEnabled) {
+                        "Anonymous Waze road alerts and cameras. Off stops all Waze network requests."
                     } else {
-                        "Traffic flow alerts off"
+                        "Off. No Waze network requests are sent."
                     },
-                    checked = settingsManager.isTrafficFlowAlertEnabled,
+                    checked = liveEnabled,
                     query = query,
                     showAll = showAll
                 ) { enabled ->
-                    settingsManager.isTrafficFlowAlertEnabled = enabled
+                    settingsManager.isLiveWazeReportsEnabled = enabled
                     render()
                 }
 
                 addSwitchRow(
                     container = container,
-                    title = "Light Traffic Alerts",
-                    subtitle = if (settingsManager.isLightTrafficAlertEnabled) {
-                        "Alerting on mild/light slowdowns"
-                    } else {
-                        "Light traffic alerts off"
-                    },
-                    checked = settingsManager.isLightTrafficAlertEnabled,
+                    title = "Live traffic (Waze)",
+                    subtitle = "Show live Waze traffic lines on the map.",
+                    checked = settingsManager.isWazeTrafficEnabled,
+                    enabled = liveEnabled,
                     query = query,
                     showAll = showAll
                 ) { enabled ->
-                    settingsManager.isLightTrafficAlertEnabled = enabled
+                    settingsManager.isWazeTrafficEnabled = enabled
                     render()
                 }
 
                 addSwitchRow(
                     container = container,
-                    title = "Hazard Report Alerts",
-                    subtitle = if (settingsManager.isHazardAlertEnabled) {
-                        "Alerting on reported road hazards"
-                    } else {
-                        "Hazard report alerts off"
-                    },
-                    checked = settingsManager.isHazardAlertEnabled,
+                    title = "Police",
+                    subtitle = "Show police reports and warn ahead.",
+                    checked = settingsManager.isWazePoliceAlertsEnabled,
+                    enabled = liveEnabled,
                     query = query,
                     showAll = showAll
                 ) { enabled ->
-                    settingsManager.isHazardAlertEnabled = enabled
+                    settingsManager.isWazePoliceAlertsEnabled = enabled
+                    render()
+                }
+                addSwitchRow(
+                    container = container,
+                    title = "Crashes",
+                    subtitle = "Show crash reports and warn ahead.",
+                    checked = settingsManager.isWazeCrashAlertsEnabled,
+                    enabled = liveEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.isWazeCrashAlertsEnabled = enabled
+                    render()
+                }
+                addSwitchRow(
+                    container = container,
+                    title = "Hazards",
+                    subtitle = "Show road hazards and warn ahead.",
+                    checked = settingsManager.isWazeHazardAlertsEnabled,
+                    enabled = liveEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.isWazeHazardAlertsEnabled = enabled
+                    render()
+                }
+                addSwitchRow(
+                    container = container,
+                    title = "Weather",
+                    subtitle = "Show weather hazards and warn ahead.",
+                    checked = settingsManager.isWazeWeatherAlertsEnabled,
+                    enabled = liveEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.isWazeWeatherAlertsEnabled = enabled
+                    render()
+                }
+                addSwitchRow(
+                    container = container,
+                    title = "Roadworks",
+                    subtitle = "Show roadwork reports and warn ahead.",
+                    checked = settingsManager.isWazeRoadworksAlertsEnabled,
+                    enabled = liveEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.isWazeRoadworksAlertsEnabled = enabled
+                    render()
+                }
+                addSwitchRow(
+                    container = container,
+                    title = "Closures",
+                    subtitle = "Show road closures and warn ahead.",
+                    checked = settingsManager.isWazeClosureAlertsEnabled,
+                    enabled = liveEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.isWazeClosureAlertsEnabled = enabled
+                    render()
+                }
+                addSwitchRow(
+                    container = container,
+                    title = "Speed cameras (Waze)",
+                    subtitle = "Show Waze speed cameras and warn ahead.",
+                    checked = settingsManager.isWazeSpeedCamerasEnabled,
+                    enabled = liveEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.isWazeSpeedCamerasEnabled = enabled
+                    render()
+                }
+                addSwitchRow(
+                    container = container,
+                    title = "Red-light cameras (Waze)",
+                    subtitle = "Show Waze red-light cameras and warn ahead.",
+                    checked = settingsManager.isWazeRedLightCamerasEnabled,
+                    enabled = liveEnabled,
+                    query = query,
+                    showAll = showAll
+                ) { enabled ->
+                    settingsManager.isWazeRedLightCamerasEnabled = enabled
                     render()
                 }
             }
@@ -767,6 +995,7 @@ class PhoneSettingsActivity : ComponentActivity() {
         title: String,
         subtitle: String,
         checked: Boolean,
+        enabled: Boolean = true,
         query: String,
         showAll: Boolean,
         onChanged: (Boolean) -> Unit
@@ -775,7 +1004,9 @@ class PhoneSettingsActivity : ComponentActivity() {
         addRowDivider(container)
         val dp = { value: Int -> PhoneUi.dp(this, value) }
         val row = rowShell(title, subtitle, clickable = false)
+        row.alpha = if (enabled) 1f else 0.45f
         val toggle = Switch(this).apply {
+            isEnabled = enabled
             isChecked = checked
             val states = arrayOf(intArrayOf(android.R.attr.state_checked))
             thumbTintList = ColorStateList(
